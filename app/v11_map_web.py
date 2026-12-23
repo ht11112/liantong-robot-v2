@@ -6,6 +6,7 @@ import http.client
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import re
 import secrets
 import threading
 from urllib.parse import urlsplit
@@ -18,7 +19,7 @@ from v11_map_plan import load_map
 HERE = Path(__file__).resolve().parent
 HOST, PC_PORT, RK_PORT = '127.0.0.1', 8766, 8767
 ACTION_PATHS = frozenset(('/api/localize', '/api/zero', '/api/preview', '/api/start', '/api/stop',
-                          '/api/ekf-turn'))
+                          '/api/ekf-turn', '/api/dock/start', '/api/dock/step', '/api/dock/reverse', '/api/dock/config'))
 
 
 # PC 通过已校验主机密钥的 SSH 通道访问 RK 本机 API。
@@ -63,7 +64,7 @@ class SSHHTTP:
             self.client = client
             return client.get_transport()
 
-    def request(self, method, path, body=None):
+    def request(self, method, path, body=None, binary=False):
         timeout = 35 if method == 'POST' else 6
         transport = self.transport()
         try:
@@ -99,6 +100,8 @@ class SSHHTTP:
             raise
         if len(raw) > limit:
             raise ValueError('RK response exceeds the size limit')
+        if binary and status == 200:
+            return status, raw
         payload = json.loads(raw)
         if not isinstance(payload, dict):
             raise ValueError('Expected a JSON object from RK')
@@ -140,6 +143,17 @@ class MapGateway:
                                                     and metadata.get('map_id') == self.costmap_id))
         return status, payload
 
+    def frame(self, photo_id=None):
+        try:
+            path = ('/api/dock/frame.jpg' if photo_id is None else
+                    '/api/dock/reference.jpg?photo_id=' + str(photo_id))
+            status, payload = self.remote.request('GET', path, binary=True)
+            if status == 200:
+                return status, payload, 'image/jpeg'
+            return status, payload, 'application/json; charset=utf-8'
+        except Exception:
+            return 502, dict(error='无法读取后视画面'), 'application/json; charset=utf-8'
+
 
 # 网页服务限本机访问，操作请求还需携带当前会话令牌。
 def handler_for(gateway):
@@ -158,7 +172,7 @@ def handler_for(gateway):
             self.send_header('Content-Length', str(len(raw)))
             self.send_header('Cache-Control', 'no-store')
             self.send_header('X-Content-Type-Options', 'nosniff')
-            self.send_header('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; form-action 'none'")
+            self.send_header('Content-Security-Policy', "default-src 'self'; img-src 'self' blob:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; form-action 'none'")
             self.end_headers()
             self.wfile.write(raw)
 
@@ -173,6 +187,10 @@ def handler_for(gateway):
                 return self.send(200, gateway.html, 'text/html; charset=utf-8')
             if target.path == '/api/state' and not target.query:
                 return self.send(*gateway.request('GET', '/api/state'))
+            if target.path == '/api/dock/frame.jpg' and not target.query:
+                return self.send(*gateway.frame())
+            if target.path == '/api/dock/reference.jpg' and re.fullmatch(r'photo_id=[1-9][0-9]*', target.query):
+                return self.send(*gateway.frame(int(target.query[9:])))
             if target.path == '/map.png' and target.query == 'v='+gateway.sha256:
                 return self.send(200, gateway.png, 'image/png')
             if (target.path == '/costmap.png' and gateway.costmap_id is not None

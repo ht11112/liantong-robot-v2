@@ -10,6 +10,7 @@ from pathlib import Path
 import sys
 import threading
 import time
+from urllib.parse import parse_qs, urlsplit
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'mcu' / 'tools'))
@@ -19,6 +20,7 @@ from v12_feedback_worker import FeedbackWorker
 from v11_ekf_worker import EkfWorker
 from v11_map_plan import CollisionError, PlanningError, TURN_TOLERANCE_RAD, load_map
 from v11_obstacles import DynamicObstacles
+from v12_dock_control import DockSettings, dock_sites, dock_segment, reverse_plan, camera_reverse_plan
 
 
 PHASES = ('idle', 'loading', 'ready', 'arming', 'move', 'turn',
@@ -37,6 +39,7 @@ POSE_HEADING_TOLERANCE_RAD = math.radians(2.)
 AMCL_CORRECTION_DISTANCE_M = .20
 AMCL_CORRECTION_YAW_RAD = math.radians(10.)
 MAP_ARRIVAL_DISTANCE_M = .10
+DOCK_PHOTO_TIMEOUT_S = 3.
 
 
 def angle(value):
@@ -72,7 +75,8 @@ def inverse(pose):
 class Navigation:
     def __init__(self, grid, localizer=None, *, mode='ready', clock=time.monotonic, scanner=None,
                  obstacle_scan_timeout_s=OBSTACLE_SCAN_TIMEOUT_S, ekf=None, ekf_turn_test=False,
-                 continuous_amcl=False):
+                 continuous_amcl=False, camera=None,
+                 dock_single_step_test=False, dock_config_path=None):
         if not math.isfinite(obstacle_scan_timeout_s) or obstacle_scan_timeout_s <= 0:
             raise ValueError('Obstacle scan timeout must be positive and finite')
         self.grid, self.localizer, self.mode, self.clock = grid, localizer, mode, clock
@@ -84,6 +88,19 @@ class Navigation:
         self.goal_task = None
         self.scanner = scanner
         self.ekf = ekf
+        self.camera = camera
+        self.dock_settings = DockSettings(grid.metadata()['map_id'], dock_config_path)
+        self.dock = dict(phase='idle', message='回桩待命', frame_seq=None, photo_id=None)
+        self.dock_motion = None
+        self.dock_camera_gap = None
+        self.dock_deadline = self.dock_solution = None
+        self.dock_search_travel = self.dock_search_yaw = 0.
+        self.dock_search_index = 0
+        self.dock_plan = None
+        self.dock_single_plan = None
+        self.dock_capture = None
+        self.dock_single_step_test = dock_single_step_test
+        self.dock_stop_outcome = None
         self.ekf_turn = (dict(phase='idle', message='仅试验单次原地转向 90°，不会直行',
                               target_deg=90., turned_deg=0., direction=None) if ekf_turn_test else None)
         self.ekf_turn_plan = None
@@ -130,6 +147,8 @@ class Navigation:
             self.goal.update(target=None, phase='cancelled', map_arrived=None, distance_m=None, reason=reason)
             self.goal_stop_time = None
             self.goal_task = None
+        if self._dock_active():
+            self._end_dock('failed', reason)
         if self._ekf_turn_active():
             self._end_ekf_turn('failed', reason)
         if self.detour is not None:
@@ -322,6 +341,7 @@ class Navigation:
             while not closed.wait(.01):
                 self._consume_feedback()
                 self._ekf_turn_cycle()
+                self._dock_cycle()
         except Exception as exc:
             with self.lock:
                 self.feedback_error = exc
@@ -443,7 +463,7 @@ class Navigation:
     @contextmanager
     def _stationary_work(self, name):
         with self.lock:
-            if self.work or self.stop_requested or self.detour is not None or self._ekf_turn_active():
+            if self.work or self.stop_requested or self.detour is not None or self._ekf_turn_active() or self._dock_active():
                 raise ValueError('当前操作正在处理')
             self._require_stationary()
             self.work, self.error = name, None
@@ -532,6 +552,220 @@ class Navigation:
     def _ekf_turn_active(self):
         return self.ekf_turn is not None and self.ekf_turn['phase'] in (
             'uploading', 'starting', 'turning', 'stopping')
+
+    def _dock_active(self):
+        return self.dock['phase'] in ('approaching', 'capturing', 'uploading', 'starting',
+                                      'searching', 'turning', 'backing', 'moving', 'stopping')
+
+    def _dock_anchor(self):
+        status = self._require_stationary()
+        capture = self.dock_capture
+        if (status.boot, status.epoch) != capture['session'] or self.stop_revision != capture['revision']:
+            raise ValueError('拍照后底盘会话变化或动作已取消')
+        if not same_pose(pose_of(status), capture['pose']):
+            raise ValueError('拍照后起点变化超过2厘米或2度')
+        if status.first_error not in (0, MCU_CANCELLED):
+            raise ValueError('底盘故障，取消回桩')
+
+    def configure_dock(self, body):
+        with self.lock:
+            if self.work or self.stop_requested or self._dock_active() or self._ekf_turn_active() or self.detour is not None:
+                raise ValueError('当前操作正在处理')
+            self._require_stationary()
+            self.dock_settings.save(body)
+
+    def _dock_ready(self):
+        if self.mode != 'drive':
+            raise ValueError('当前模式不允许回桩')
+        if self.work or self.stop_requested or self.detour is not None or self._ekf_turn_active() or self._dock_active():
+            raise ValueError('当前操作正在处理')
+        self._require_stationary()
+        if self.camera is None:
+            raise ValueError('后视相机未启用')
+
+    def _begin_dock(self, single=None):
+        self.dock_camera_gap = None
+        self.dock_single_plan = single
+        self.dock_plan = self.dock_capture = self.dock_solution = None
+        self.dock_deadline = None
+        self.dock_search_index = 0
+        self.dock_search_travel = 0.
+        self.dock_search_yaw = self.latest.status.yaw
+        self.dock_motion = 'step' if single is not None else 'approach'
+        self.dock.update(frame_seq=None, photo_id=None, plan=None, search_angle_deg=0.,
+                         reverse_budget_s=None)
+
+    def request_dock(self):
+        with self.lock:
+            self._dock_ready()
+            pose = self._map_pose()
+            if pose is None:
+                raise ValueError('回桩驶近需要先手动建立地图位姿')
+            waiting = dock_sites(self.dock_settings.value)['waiting']
+            nearby = math.hypot(pose['x']-waiting['x'], pose['y']-waiting['y']) <= .10
+        if not nearby:
+            self.preview(waiting)
+        with self.lock:
+            self._dock_ready()
+            self._begin_dock()
+            if nearby:
+                self.plan = self.route = None
+                self.dock.update(phase='stopping', message='已在等待点，正在确认停稳')
+                self.dock_stop_outcome = 'continue'
+                self._queue_stop()
+            else:
+                self.request_start(self.plan['id'])
+                self.dock.update(phase='approaching', message='正在沿保存地图驶向桩前等待点')
+
+    def request_dock_step(self, kind, value):
+        if not self.dock_single_step_test:
+            raise ValueError('未启用现场单步验收')
+        if kind == 'move' and not -.05 <= value <= -.02:
+            raise ValueError('验收倒车距离须为2至5厘米')
+        plan = dock_segment(kind, value)
+        with self.lock:
+            self._dock_ready()
+            self._begin_dock(plan)
+            self.plan = self.route = None
+            self.dock.update(phase='stopping', message='正在确认停稳，随后拍照单步验收')
+            self.dock_stop_outcome = 'continue'
+            self._queue_stop()
+
+    def _start_dock_photo(self):
+        status = self._require_stationary()
+        if self.dock_motion == 'approach':
+            self.dock_search_travel = 0.
+            self.dock_search_yaw = status.yaw
+        self.dock_capture = dict(id=self.camera.request_photo(), session=(status.boot, status.epoch),
+                                 pose=pose_of(status), revision=self.stop_revision,
+                                 deadline=self.clock() + DOCK_PHOTO_TIMEOUT_S)
+        self.dock.update(phase='capturing', message='已停稳，正在拍摄新的标签照片')
+
+    def request_camera_reverse(self):
+        if not self.dock_single_step_test:
+            raise ValueError('未启用现场单步验收')
+        with self.lock:
+            self._dock_ready()
+            self._begin_dock()
+            self.dock_camera_gap = .10
+            self.plan = self.route = None
+            self.dock.update(phase='stopping', message='正在确认停稳，随后拍摄ID1并估算倒退至镜头10厘米')
+            self.dock_stop_outcome = 'continue'
+            self._queue_stop()
+
+    def _queue_dock_motion(self, role, plan):
+        self.dock_motion, self.dock_plan = role, plan
+        self.pending = plan
+        self.work, self.error = 'uploading', None
+        self.dock.update(phase='uploading', message='正在上传' + {'search':'搜索转向', 'align':'初始转向',
+                          'reverse':'连续倒车', 'step':'单步验收'}[role])
+        self.stop_ack = self.stop_verified = self.stop_evidence = None
+
+    def _dock_after_stop(self):
+        if self.dock_motion == 'align':
+            status = self._require_stationary()
+            self.dock_capture.update(pose=pose_of(status), revision=self.stop_revision)
+            self._queue_dock_motion('reverse', dock_segment('move', -self.dock_solution['reverse_m']))
+        else:
+            self._start_dock_photo()
+
+    def _end_dock(self, outcome, message):
+        capturing = self.dock['phase'] == 'capturing'
+        if capturing and self.dock_capture is not None:
+            self.camera.cancel_photo(self.dock_capture['id'])
+        self.dock_deadline = None
+        self.detour = None
+        self.dock_stop_outcome = outcome
+        if outcome in ('failed', 'cancelled'):
+            self.dock['photo_id'] = None
+            self.pending = self.lease_task = None
+        if self.stop_requested and self.stop_verified:
+            self.dock.update(phase=outcome, message=message)
+            return
+        self.dock.update(phase='stopping' if self.connected else 'failed', message=message)
+        if self.connected and not self.stop_requested:
+            self._queue_stop()
+
+    def _dock_cycle(self):
+        with self.lock:
+            if not self._dock_active():
+                return
+            status = self.latest.status if self.latest else None
+            if self.dock['phase'] == 'stopping':
+                if (not self._fresh() or status.flags & RX_FAULT or status.first_drive_error
+                        or status.first_error not in (0, MCU_CANCELLED)):
+                    self.dock_stop_outcome = 'failed'
+                    self.dock['message'] = '停车期间底盘反馈失效或故障'
+                return
+            try:
+                if not self._fresh():
+                    raise ValueError('底盘反馈已过期')
+                if status.flags & RX_FAULT or status.first_drive_error or status.first_error not in (0, MCU_CANCELLED):
+                    raise ValueError('底盘故障，取消回桩')
+                if self.dock_solution is None:
+                    self.dock_search_travel += angle(status.yaw - self.dock_search_yaw)
+                self.dock_search_yaw = status.yaw
+                self.dock['search_angle_deg'] = math.degrees(self.dock_search_travel)
+                if self.dock_deadline is not None and self.clock() >= self.dock_deadline:
+                    raise ValueError('连续倒车总预算到期')
+                if self.work or self.stop_requested:
+                    return
+                phase = self.dock['phase']
+                if phase in ('approaching', 'searching', 'turning', 'backing', 'moving'):
+                    if phase == 'approaching' and self.detour is not None:
+                        return
+                    if status.state in (7, 8) and status.flags & ARRIVAL_REACHED:
+                        outcome = ('complete' if self.dock_motion == 'reverse' else
+                                   'step_complete' if self.dock_motion == 'step' else 'continue')
+                        self._end_dock(outcome, '倒车计划执行完成' if outcome == 'complete' else '动作完成，正在确认停稳')
+                    elif status.state not in LEASE_STATES or not status.flags & EXECUTING:
+                        raise ValueError('底盘动作意外结束')
+                    return
+                if phase != 'capturing':
+                    return
+                self._dock_anchor()
+                observation = self.camera.photo_result(self.dock_capture['id'])
+                if observation is None:
+                    if self.clock() >= self.dock_capture['deadline']:
+                        raise ValueError('拍摄超过3秒或没有新的图像')
+                    return
+                if observation['photo_id'] != self.dock_capture['id']:
+                    raise ValueError('照片编号不匹配')
+                if not observation['ready'] or observation.get('tag_id') != 1:
+                    if not observation.get('image_valid') or observation.get('tag_id') == 1:
+                        raise ValueError(observation.get('reason') or '照片无效')
+                    if self.dock_single_plan is not None or self.dock_camera_gap is not None:
+                        raise ValueError('单步验收需要有效ID1')
+                    if self.dock_search_index >= 12:
+                        raise ValueError('一圈搜索未发现ID1，已停止；角度以实测累计值为准')
+                    self.dock_search_index += 1
+                    turn = self.dock_search_index * math.pi / 6 - self.dock_search_travel
+                    self._queue_dock_motion('search', dock_segment('normal_turn', turn))
+                    return
+                self.dock.update(photo_id=self.dock_capture['id'], frame_seq=observation['frame_seq'])
+                if self.dock_single_plan is not None:
+                    self._queue_dock_motion('step', self.dock_single_plan)
+                    return
+                if self.dock_camera_gap is not None:
+                    self.dock_solution = camera_reverse_plan(observation, self.dock_camera_gap)
+                    self.dock['plan'] = dict(self.dock_solution)
+                    self.dock['reverse_budget_s'] = self.dock_solution['budget_s']
+                    self._queue_dock_motion('reverse', dock_segment('move', -self.dock_solution['reverse_m']))
+                    return
+                self.dock_solution = reverse_plan(observation)
+                self.dock['plan'] = dict(self.dock_solution)
+                pose = self._map_pose()
+                if pose is not None:
+                    self.dock['plan']['target_map'] = compose(pose, dict(self.dock_solution['target_body'], yaw=0.))
+                self.dock['reverse_budget_s'] = self.dock_solution['budget_s']
+                turn = self.dock_solution['turn_rad']
+                if abs(turn) > TURN_TOLERANCE_RAD:
+                    self._queue_dock_motion('align', dock_segment('normal_turn', turn))
+                else:
+                    self._queue_dock_motion('reverse', dock_segment('move', -self.dock_solution['reverse_m']))
+            except (ValueError, RuntimeError) as exc:
+                self._end_dock('failed', str(exc))
+
 
     def _turn_feedback(self):
         if self.mode != 'drive' or self.ekf_turn is None:
@@ -650,7 +884,7 @@ class Navigation:
     def request_start(self, plan_id):
         with self.lock:
             self._require_stationary()
-            if self.work or self.stop_requested or self.detour is not None or self._ekf_turn_active():
+            if self.work or self.stop_requested or self.detour is not None or self._ekf_turn_active() or self._dock_active():
                 raise ValueError('当前操作正在处理')
             if self.plan is None or self.plan['id'] != plan_id or not self.plan['segments']:
                 raise ValueError('请预览一条可执行的新路径')
@@ -677,6 +911,9 @@ class Navigation:
                                  reason='已人工停车，自动续行已取消')
                 self.goal_stop_time = None
                 self.goal_task = None
+            if self._dock_active():
+                self._end_dock('cancelled', '已人工取消视觉对准')
+                return
             if self._ekf_turn_active():
                 self._end_ekf_turn('cancelled', '已人工取消 EKF 转向')
                 return
@@ -820,6 +1057,37 @@ class Navigation:
             elif self.detour is not None:
                 self._cancel_detour('底盘未进入续行状态，请人工处理')
 
+    def _upload_dock(self, master, plan):
+        with self.lock:
+            if self.stop_requested:
+                return
+            self._dock_anchor()
+            revision = self.feedback.stop_revision if self.feedback is not None else None
+        reply = (master.upload(plan, on_ack=self._observe_upload, revision=revision) if self.feedback is not None
+                 else master.upload(plan, on_ack=self._observe_upload))[-1]
+        with self.lock:
+            if self.stop_requested:
+                return
+            self._dock_anchor()
+            self.work = 'starting'
+            self.dock.update(phase='starting', message='正在启动对接单步')
+            revision = self.feedback.stop_revision if self.feedback is not None else None
+        started = (master.start(reply.status.task, revision=revision) if self.feedback is not None
+                   else master.start(reply.status.task))
+        self.observe(started)
+        with self.lock:
+            if self.stop_requested:
+                return
+            status = started.status
+            if status.state not in LEASE_STATES or not status.lease_remaining_ms:
+                raise ValueError('底盘未进入对接执行状态')
+            self.lease_task = status.boot, status.epoch, status.task
+            self.dock_deadline = (started.sent_at + self.dock_solution['budget_s']
+                                  if self.dock_motion == 'reverse' else None)
+            phase = {'step':'moving', 'search':'searching', 'align':'turning', 'reverse':'backing'}[self.dock_motion]
+            self.dock.update(phase=phase, message={'step':'单步验收中', 'search':'搜索ID1，按实测累计转角安排方位',
+                'align':'执行一次初始转向', 'reverse':'连续倒车中，不再拍照或调整路线'}[self.dock_motion])
+
     def _lease_seconds(self, exchange):
         # The MCU computes its remaining time after this send, so this is a lower bound.
         return max(0., exchange.sent_at + exchange.status.lease_remaining_ms / 1000. - self.clock())
@@ -828,6 +1096,16 @@ class Navigation:
     def _renew_if_due(self, master, reply):
         if self._ekf_turn_active():
             return
+        with self.lock:
+            if self._dock_active():
+                if self.dock_motion not in ('approach', 'reverse'):
+                    return
+                if self.dock_motion == 'reverse':
+                    if self.dock['phase'] != 'backing':
+                        return
+                    if self.clock() >= self.dock_deadline:
+                        self._end_dock('failed', '连续倒车总预算到期')
+                        return
         if self.feedback is not None:
             self._consume_feedback()
         with self.lock:
@@ -876,6 +1154,18 @@ class Navigation:
                 self.error = '停稳确认到期，仍在更新底盘状态'
             else:
                 self.error = error.get('message', '停车未确认')
+
+            if self.dock['phase'] == 'stopping':
+                outcome = self.dock_stop_outcome if self.stop_verified else 'failed'
+                if outcome == 'continue':
+                    try:
+                        self._dock_after_stop()
+                    except Exception as exc:
+                        self.dock.update(phase='failed', message='无法开始拍照：' + str(exc), photo_id=None)
+                else:
+                    message = ('倒车计划执行完成，已停稳' if outcome == 'complete' else
+                               self.dock['message'] + ('；实测停稳已确认' if self.stop_verified else '；停稳尚未确认'))
+                    self.dock.update(phase=outcome, message=message)
 
             if self.ekf_turn is not None and self.ekf_turn['phase'] == 'stopping':
                 estimate = self.ekf.ekf_snapshot() if self.ekf is not None else None
@@ -1032,7 +1322,10 @@ class Navigation:
                     if stop:
                         self._stop(master)
                     elif plan is not None:
-                        self._upload(master, plan)
+                        if plan is self.dock_plan:
+                            self._upload_dock(master, plan)
+                        else:
+                            self._upload(master, plan)
                     else:
                         reply = master.query()
                         if reply is not None:
@@ -1040,7 +1333,8 @@ class Navigation:
                             with self.lock:
                                 reply = self.latest
                             self._amcl_cycle()
-                            if self.mode == 'drive' and (self.scanner is not None or self.continuous_amcl):
+                            if (self.scanner is not None and self.mode == 'drive'
+                                    and (not self._dock_active() or self.dock_motion == 'approach')):
                                 self._avoidance_cycle(master, reply)
                             self._renew_if_due(master, reply)
                     if master.failed:
@@ -1052,6 +1346,11 @@ class Navigation:
                         self.observe(exc.exchange)
                     with self.lock:
                         self.error = str(exc)
+                        if self._dock_active():
+                            if stop:
+                                self.dock.update(phase='failed', message='停车未确认：' + self.error)
+                            else:
+                                self._end_dock('failed', self.error)
                         if self._ekf_turn_active():
                             self._end_ekf_turn('failed', self.error)
                         if self.scanner is not None:
@@ -1102,7 +1401,7 @@ class Navigation:
             status_fresh = (self.connected and self.latest is not None
                             and 0 <= self.clock() - self.latest.sent_at < SOURCE_MAX_AGE_S)
             preparing = (not self.work and not self.stop_requested and self.detour is None
-                         and not self._ekf_turn_active() and self._stationary())
+                         and not self._ekf_turn_active() and not self._dock_active() and self._stationary())
             can_ekf_turn = False
             if preparing and self.ekf_turn is not None:
                 try:
@@ -1167,7 +1466,7 @@ class Navigation:
                                     if pose is not None and self.origin else None),
                         trail=list(self.trail), preview=self.plan, route=self.route,
                         connected=self.connected,
-                        source_fresh=fresh, busy=bool(self.work or self.stop_requested or self._ekf_turn_active()), mode=self.mode,
+                        source_fresh=fresh, busy=bool(self.work or self.stop_requested or self._ekf_turn_active() or self._dock_active()), mode=self.mode,
                         task=task, avoidance=avoidance, can_prepare=preparing,
                         can_localize=preparing and self.localizer is not None,
                         goal=dict(self.goal, target=dict(self.goal['target']) if self.goal['target'] else None)
@@ -1176,6 +1475,11 @@ class Navigation:
                         can_ekf_turn=can_ekf_turn,
                         can_start=bool(preparing and pose and self.plan and self.plan['segments']),
                         can_stop=self.connected and self.mode == 'drive', error=self.error)
+            result['camera'] = self.camera.snapshot() if self.camera is not None else None
+            result['dock'] = dict(self.dock, config=dict(self.dock_settings.value),
+                                  sites=dock_sites(self.dock_settings.value))
+            result['can_dock'] = bool(preparing and pose and self.mode == 'drive' and self.camera is not None)
+            result['can_dock_step'] = bool(self.dock_single_step_test and preparing and self.mode == 'drive' and self.camera is not None)
             if communication is not None:
                 communication = dict(communication, consumer_missed=self.feedback_missed,
                                      consumer_lag_ms=(None if cached is None or self.latest is None else
@@ -1218,6 +1522,26 @@ def handler_for(nav):
         def do_GET(self):
             if self.path == '/api/state':
                 self.send(200, nav.snapshot())
+            elif urlsplit(self.path).path == '/api/dock/reference.jpg':
+                params = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                values = params.get('photo_id', [])
+                if set(params) != {'photo_id'} or len(values) != 1 or not values[0].isascii() or not values[0].isdigit():
+                    self.send(404, dict(error='参考照片不存在'))
+                    return
+                photo_id = int(values[0])
+                with nav.lock:
+                    frame = (nav.camera.reference_frame(photo_id)
+                             if nav.camera is not None and photo_id == nav.dock['photo_id'] else None)
+                if frame is None:
+                    self.send(404, dict(error='参考照片不存在'))
+                else:
+                    self.send(200, frame, 'image/jpeg')
+            elif self.path == '/api/dock/frame.jpg' and nav.camera is not None:
+                frame = nav.camera.frame()
+                if frame is None:
+                    self.send(503, dict(error='后视画面不可用'))
+                else:
+                    self.send(200, frame, 'image/jpeg')
             elif (self.path == '/api/feedback-timing' and nav.feedback is not None
                   and nav.feedback.timing is not None):
                 self.send(200, nav.feedback.timing.snapshot())
@@ -1246,6 +1570,20 @@ def handler_for(nav):
                     nav.request_start(checked_body(body, ('plan_id',))['plan_id'])
                 elif self.path == '/api/ekf-turn':
                     nav.request_ekf_turn(checked_body(body, ('direction',))['direction'])
+                elif self.path == '/api/dock/config':
+                    nav.configure_dock(body)
+                elif self.path == '/api/dock/start':
+                    checked_body(body, ())
+                    nav.request_dock()
+                elif self.path == '/api/dock/step':
+                    if (not isinstance(body, dict) or set(body) != {'kind', 'value'}
+                            or body['kind'] not in ('move', 'turn')
+                            or type(body['value']) not in (int, float) or not math.isfinite(body['value'])):
+                        raise ValueError('单步验收参数不正确')
+                    nav.request_dock_step(body['kind'], body['value'])
+                elif self.path == '/api/dock/reverse':
+                    checked_body(body, ())
+                    nav.request_camera_reverse()
                 elif self.path == '/api/stop':
                     checked_body(body, ())
                     nav.request_stop()
@@ -1286,6 +1624,18 @@ def main(argv=None):
     parser.add_argument('--ekf-imu-topic', help='启用二维融合，使用此 IMU 陀螺仪话题')
     parser.add_argument('--ekf-executable', type=Path, help='使用指定的 robot_localization EKF 程序')
     parser.add_argument('--ekf-turn-test', action='store_true', help='允许显式触发单次 EKF 监督的原地 90° 转向试验')
+    parser.add_argument('--dock-config', type=Path,
+                        default=Path.home()/'.local/state/liantong-robot/dock-config.json',
+                        help='绑定地图的桩位JSON，服务重启后保留')
+    parser.add_argument('--dock-camera', help='后视相机设备，启用只读画面')
+    parser.add_argument('--dock-tag-id', type=int, help='实际识别并确认的 tag36h11 ID')
+    parser.add_argument('--dock-tag-size-m', type=float, help='尺量的标签黑边边长（米）')
+    parser.add_argument('--dock-camera-height-m', type=float, help='尺量的相机高度（米）')
+    parser.add_argument('--dock-camera-yaw-deg', type=float, help='相机安装偏航（度）')
+    parser.add_argument('--dock-camera-pitch-deg', type=float, help='相机安装俯仰（度）')
+    parser.add_argument('--dock-camera-roll-deg', type=float, help='相机安装横滚（度）')
+    parser.add_argument('--dock-visual-verified', action='store_true', help='静态多距离和偏移验证通过后启用对接动作')
+    parser.add_argument('--dock-single-step-test', action='store_true', help='允许人工看护的对接单步现场验收')
     args = parser.parse_args(argv)
     if args.ekf_executable is not None and not args.ekf_imu_topic:
         parser.error('--ekf-executable 需要 --ekf-imu-topic')
@@ -1309,8 +1659,18 @@ def main(argv=None):
     ekf = None
     if args.ekf_imu_topic:
         ekf = EkfWorker(args.ekf_imu_topic, args.ekf_executable)
+    camera = None
+    if args.dock_camera:
+        from v12_dock_camera import DockCamera
+        camera = DockCamera(args.dock_camera, target_id=args.dock_tag_id, tag_size_m=args.dock_tag_size_m,
+                            mount_yaw_deg=args.dock_camera_yaw_deg, mount_pitch_deg=args.dock_camera_pitch_deg,
+                            mount_roll_deg=args.dock_camera_roll_deg, camera_height_m=args.dock_camera_height_m,
+                            verified=args.dock_visual_verified)
+        camera.start()
     nav = Navigation(grid, localizer, mode=args.mode, scanner=scanner, ekf=ekf, ekf_turn_test=args.ekf_turn_test,
-                     obstacle_scan_timeout_s=args.obstacle_scan_timeout, continuous_amcl=args.continuous_amcl)
+                     camera=camera, dock_single_step_test=args.dock_single_step_test, dock_config_path=args.dock_config,
+                     obstacle_scan_timeout_s=args.obstacle_scan_timeout,
+                     continuous_amcl=args.continuous_amcl)
     closed = threading.Event()
     workers = [threading.Thread(target=nav.run, args=(args.port, closed, args.trace_feedback_timing),
                                 name='v12-navigation')]
@@ -1336,6 +1696,8 @@ def main(argv=None):
             scanner.close()
         if ekf is not None:
             ekf.close()
+        if camera is not None:
+            camera.close()
 
 
 if __name__ == '__main__':
