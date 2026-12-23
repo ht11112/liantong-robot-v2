@@ -11,7 +11,7 @@ from dataclasses import replace
 from unittest.mock import Mock, patch
 
 import test_v11_map_runtime as base
-from mcu_v11 import EXECUTING, ODOM_INITIALIZED, ODOM_VALID, RX_FAULT, STOP_CONFIRMED, Rejected
+from mcu_v11 import EXECUTING, ODOM_INITIALIZED, ODOM_VALID, RX_FAULT, STOP_CONFIRMED, Rejected, canonical_segments
 from v11_map_runtime import Navigation, handler_for
 from v12_dock_control import DockSettings, dock_segment, dock_sites, reverse_plan, camera_reverse_plan
 
@@ -69,7 +69,10 @@ class GeometryTest(unittest.TestCase):
 
     def test_boundary_budget_and_wire_are_real_production(self):
         self.assertEqual(reverse_plan(dict(plane_x_m=-1.25, plane_y_m=0., normal_x=1., normal_y=0.))['budget_s'], 125)
-        self.assertEqual(struct.unpack('<If', dock_segment('move', -1.).segments[0]), (3, -1.))
+        self.assertEqual(struct.unpack('<If', dock_segment('move', -1.).segments[0]), (4, -1.))
+        self.assertEqual(struct.unpack('<If', dock_segment('turn', math.radians(2)).segments[0])[0], 5)
+        guided, _, _ = canonical_segments({'segments': [{'kind': 'move', 'distance_m': .5, 'guided': True}]})
+        self.assertEqual(struct.unpack('<I', guided[0][:4])[0], 3)
         self.assertEqual(struct.unpack('<If', dock_segment('normal_turn', math.pi/6).segments[0])[0], 2)
         for value in (-1.001, -.005, 0., .01, float('nan')):
             with self.assertRaises(ValueError):
@@ -177,7 +180,7 @@ class DockTest(unittest.TestCase):
         self.stop_proof()
         plan = self.photo(plane_y_m=.15)
         kind, distance = struct.unpack('<If', plan.segments[0])
-        self.assertEqual(kind, 3)
+        self.assertEqual(kind, 4)
         self.assertAlmostEqual(distance, -.4, places=6)
         self.assertEqual(self.nav.dock_motion, 'reverse')
         self.start_motion()

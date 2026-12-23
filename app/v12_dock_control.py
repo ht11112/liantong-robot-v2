@@ -14,10 +14,10 @@ def dock_segment(kind, value):
     if not math.isfinite(value):
         raise ValueError('动作必须为有限数')
     if kind == 'move':
-        code, lower, upper = 3, -1., -.005
+        code, lower, upper = 4, -1., -.005
         valid = lower <= value < upper
     elif kind == 'turn':
-        code, lower, upper = 4, math.radians(1), math.radians(5)
+        code, lower, upper = 5, math.radians(1), math.radians(5)
         valid = lower < abs(value) <= upper
     elif kind == 'normal_turn':
         code, lower, upper = 2, 0., 2 * math.pi
@@ -29,7 +29,7 @@ def dock_segment(kind, value):
     raw = struct.pack('<If', code, value)
     quantized = struct.unpack('<f', raw[4:])[0]
     lower, upper = (struct.unpack('<f', struct.pack('<f', bound))[0] for bound in (lower, upper))
-    if not (lower <= quantized < upper if code == 3 else lower < abs(quantized) <= upper):
+    if not (lower <= quantized < upper if code == 4 else lower < abs(quantized) <= upper):
         raise ValueError('对接动作在 float32 编码后超出限制')
     return QueuePlan((raw,), zlib.crc32(raw))
 

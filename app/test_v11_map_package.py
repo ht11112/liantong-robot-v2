@@ -44,7 +44,7 @@ class MapPackageTests(unittest.TestCase):
                                    map_sha256=sha(pgm.read_bytes()),
                                    yaml_sha256=sha(yaml.read_bytes()))
             files, manifest = builder.assemble(args)
-            self.assertEqual(manifest['wire_version'], 12)
+            self.assertEqual(manifest['wire_version'], 13)
             self.assertIn('app/v11_obstacles.py', files)
             self.assertIn('app/v12_feedback_worker.py', files)
             self.assertIn('scripts/benchmark_v12_feedback.py', files)

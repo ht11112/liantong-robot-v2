@@ -1,4 +1,4 @@
-"""Build an RK V12 navigation package from source and an external saved map."""
+"""Build the RK navigation package with explicit wire-version metadata."""
 
 import argparse
 import ast
@@ -12,7 +12,6 @@ from verify_source import ROOT
 
 sys.path.insert(0, str(ROOT / 'app'))
 sys.path.insert(0, str(ROOT / 'mcu' / 'tools'))
-sys.path.insert(0, str(ROOT / 'mcu' / 'tools'))
 from v11_map_plan import load_map
 from mcu_v11 import VERSION
 
@@ -22,6 +21,7 @@ SOURCES = (
     'app/v11_map_runtime.py', 'app/v11_map_plan.py', 'app/v11_ros.py', 'app/v11_obstacles.py',
     'app/v11_ekf.py', 'app/v11_ekf_worker.py',
     'app/v12_dock_camera.py', 'app/v12_dock_control.py',
+    'app/v13_move_control.py',
     'app/manual_mapping_runtime.py', 'app/simple_p2p_history.py',
     'mcu/tools/mcu_v10.py', 'mcu/tools/mcu_v11.py',
 )

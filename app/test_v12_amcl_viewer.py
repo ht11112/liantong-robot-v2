@@ -35,11 +35,12 @@ for(const tag of html.split('<script>')[0].match(/<[^>]+>/g)){
 }
 const $=id=>{assert(nodes.has(id),`Missing HTML element ${id}`);return nodes.get(id);};
 for(const id of ['seed-x','seed-y','seed-yaw','goal-x','goal-y'])$(id).value='0';
-const sandbox={document:{getElementById:$},window:{devicePixelRatio:1,addEventListener(){}},Image:class{},
+const sandbox={document:{getElementById:$},window:{devicePixelRatio:1,addEventListener(){},setTimeout(){return 1;},clearTimeout(){}},Image:class{},
+  AbortController:globalThis.AbortController,
   fetch(...args){requests.push(args);throw Error('Rendering must not send a request');},console};
 let script=html.match(/<script>([\s\S]*?)<\/script>/)[1];
-assert.equal(script.split('render();poll();').length,2);
-script=script.replace('render();poll();',`window.viewer={apply(next){state=next;image={};imageKey=next.map?.pgm_sha256||'';render();},screen};`);
+assert.equal(script.split('render();poll();pollFrame();').length,2);
+script=script.replace('render();poll();pollFrame();',`window.viewer={apply(next){state=next;image={};imageKey=next.map?.pgm_sha256||'';render();},screen};`);
 vm.runInNewContext(script,sandbox,{filename:'v11_map_viewer.html'});
 const map={width:200,height:100,resolution:.05,origin:[1,2,Math.PI/2],pgm_sha256:'map-pgm',map_id:'r5'};
 const pose={x:1,y:3,yaw:0},amcl={x:0,y:3,yaw:Math.PI/4};
