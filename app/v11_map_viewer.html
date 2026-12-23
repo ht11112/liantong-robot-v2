@@ -1,0 +1,604 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>地图导航 · 联通机器人</title>
+  <style>
+    :root{--ink:#202c43;--muted:#65748a;--line:#dfe6f0;--paper:#fff;--bg:#f3f6fa;--blue:#315dd3;--green:#13745d;--orange:#ad6a19;--red:#a9303c;--violet:#7c45ac}
+    *{box-sizing:border-box} [hidden]{display:none!important}
+    body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif}
+    button,input{font:inherit} button{cursor:pointer;background:white;color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:9px 12px;font-weight:600}
+    button:disabled{cursor:not-allowed;opacity:.48} button:focus-visible,input:focus-visible{outline:3px solid #a6bcfd;outline-offset:2px}
+    .primary{background:var(--blue);border-color:var(--blue);color:white}.stop{background:#ffeff1;border-color:#f0ccd2;color:var(--red)}
+    header{display:flex;align-items:center;justify-content:space-between;gap:16px;background:white;border-bottom:1px solid var(--line);padding:15px max(18px,calc((100vw - 1400px)/2))}
+    .brand{display:flex;align-items:center;gap:12px}.mark{display:grid;place-items:center;width:37px;height:37px;border-radius:10px;background:#2444a5;color:white;font-weight:750}
+    .brand strong{display:block;font-size:15px}.brand small,.muted{color:var(--muted)}
+    .pill{display:inline-block;border-radius:20px;background:#eef2f8;color:var(--muted);padding:4px 10px;font-size:12px;font-weight:650;white-space:nowrap}.pill.on{background:#e9f7f0;color:var(--green)}
+    main{max-width:1440px;margin:auto;padding:22px 20px 34px}.heading{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:15px}h1{margin:0 0 5px;font-size:24px}h2{margin:0;font-size:15px}p{margin:6px 0}
+    .notice{padding:9px 12px;border:1px solid #e9d7af;background:#fff7e8;color:#7c531b;border-radius:8px;margin-bottom:12px}
+    .layout{display:grid;grid-template-columns:minmax(0,1fr) 350px;grid-template-areas:"map side" "costmap side" "dock side";gap:16px;align-items:start}.navigation-map{grid-area:map}.costmap{grid-area:costmap}.dock{grid-area:dock}.side{grid-area:side;display:grid;gap:12px}.card{background:var(--paper);border:1px solid var(--line);border-radius:12px;overflow:hidden}
+    .dock-image{display:block;width:100%;max-width:640px;aspect-ratio:4/3;object-fit:contain;background:#1f2937}.dock-status{color:#a9303c}.dock .body{display:grid;gap:8px}
+    .cardhead{display:flex;align-items:center;justify-content:space-between;gap:9px;border-bottom:1px solid var(--line);padding:12px 15px}.body{padding:12px 15px}.map-controls,.actions,.legend{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.map-controls button{padding:5px 9px;font-size:12px}.map-controls button[aria-pressed="true"]{background:#eaf0ff;border-color:#cbd9fd;color:#254ba8}
+    .canvas-box{position:relative;height:clamp(430px,64vh,680px);background:#e8edf4}.canvas-box canvas{display:block;width:100%;height:100%;touch-action:none;cursor:crosshair}.map-help{position:absolute;top:9px;left:10px;right:10px;width:fit-content;max-width:calc(100% - 20px);padding:5px 8px;border-radius:6px;background:#fffffff2;color:var(--muted);font-size:12px;pointer-events:none}.map-foot{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:12px;padding:10px 13px;color:var(--muted)}.legend span{display:inline-flex;align-items:center;gap:5px}.legend i{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--blue)}.legend .trail{background:var(--green)}.legend .goal{background:#d58626}.legend .seed{background:var(--violet)}
+    .fields{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:8px 0 10px}.fields.two{grid-template-columns:repeat(2,minmax(0,1fr))}.fields label{font-size:12px;color:var(--muted)}input{width:100%;min-width:0;background:white;color:var(--ink);border:1px solid var(--line);border-radius:7px;padding:7px 8px;margin-top:3px}.actions button{flex:1}.summary,.message{margin:9px 0 0;background:#f4f7fc;padding:7px 9px;border-radius:7px;font-size:12px;overflow-wrap:anywhere}.message.error{color:var(--red);background:#ffeff1}.body small{display:block;color:var(--muted);line-height:1.55}.body dl{margin:0}.kv{display:flex;justify-content:space-between;gap:12px;padding:5px 0;border-bottom:1px solid #eef2f7;font-size:12px}.kv dt{color:var(--muted)}.kv dd{margin:0;text-align:right;overflow-wrap:anywhere}.mono{font-family:ui-monospace,Consolas,monospace;font-variant-numeric:tabular-nums}progress{width:100%;height:8px;margin-top:9px;accent-color:var(--blue)}
+    .costmap-content{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}.costmap-box{display:grid;place-items:center;height:148px;background:#e8edf4}.costmap-box canvas{display:block;width:100%;height:100%;min-height:0}.costmap-box p{margin:12px;color:var(--muted);text-align:center}
+    .costmap-content .map-foot{display:grid;align-content:center;justify-content:start}.costmap .cardhead a{color:var(--blue);font-size:12px;white-space:nowrap}
+    .costmap-legend i{width:11px;height:11px;border-radius:2px;border:1px solid #c4cfdd}.costmap-legend .occupied{background:#000}.costmap-legend .inflated{background:#646464}.costmap-legend .unknown{background:#afafaf}.costmap-legend .free{background:#fff}
+    .legend .radar{background:#e45b30}.legend .amcl{background:#b43099}
+    @media(max-width:850px){.layout{grid-template-columns:1fr;grid-template-areas:"map" "side" "costmap" "dock"}.side{grid-template-columns:repeat(2,minmax(0,1fr))}.canvas-box{height:500px}}
+    @media(max-width:540px){main{padding:16px 12px}.heading{align-items:flex-start}.side{grid-template-columns:1fr}.canvas-box{height:390px}.cardhead{align-items:flex-start}.map-controls{justify-content:flex-end}h1{font-size:21px}}
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand"><span class="mark" aria-hidden="true">V12</span><div><strong>联通机器人</strong><small>本地地图控制台</small></div></div>
+    <span id="connection" class="pill" role="status">正在连接 RK</span>
+  </header>
+  <main>
+    <div class="heading"><div><h1>地图点到点导航</h1><p class="muted">在保存地图上选点，先预览队列，再按当前模式提交。</p></div><span class="pill" id="run-mode">模式待确认</span></div>
+    <p id="offline" class="notice" role="status" hidden></p>
+    <div class="layout">
+      <section class="card navigation-map" aria-label="保存地图与轨迹">
+        <div class="cardhead"><h2>保存地图</h2><div class="map-controls" aria-label="地图选点模式"><button id="pick-goal" type="button" aria-pressed="true">选目标</button><button id="pick-seed" type="button" aria-pressed="false">设起点与车头</button></div></div>
+        <div class="canvas-box"><canvas id="map" aria-label="保存地图、预览路径与车辆轨迹；可使用右侧坐标输入替代选点"></canvas><div class="map-help" id="map-help">等待地图信息</div></div>
+        <div class="map-foot"><div class="legend"><span><i></i><span id="vehicle-legend">车辆 / 预览</span></span><span id="amcl-legend" hidden><i class="amcl"></i><span id="amcl-legend-label">AMCL 观测</span></span><span><i class="trail"></i>轨迹</span><span><i class="goal"></i>目标</span><span><i class="seed"></i>定位起点</span><span id="map-radar-legend" hidden><i class="radar"></i>雷达障碍</span></div><span id="map-details">等待已校验地图</span></div>
+      </section>
+      <aside class="side" aria-label="定位与任务控制">
+        <section class="card">
+          <div class="cardhead"><h2>1 · 建立地图位姿</h2><span class="pill" id="localization">待定位</span></div>
+          <div class="body"><small>点击地图设起点，拖动给车头方向。也可填写坐标。</small>
+            <div class="fields"><label>X（m）<input id="seed-x" type="number" step=".01" inputmode="decimal"></label><label>Y（m）<input id="seed-y" type="number" step=".01" inputmode="decimal"></label><label>朝向（°）<input id="seed-yaw" type="number" step=".1" inputmode="decimal" value="0"></label></div>
+            <div class="actions"><button id="localize" type="button" disabled>单次定位</button><button id="zero" type="button" disabled>置0</button></div>
+            <p class="summary" id="pose">当前位置尚未建立</p><small id="local-pose"></small><small id="localization-reason"></small>
+            <div id="amcl-tracking" hidden>
+              <dl style="margin-top:9px">
+                <div class="kv"><dt>AMCL 地图观测</dt><dd class="mono" id="amcl-pose">—</dd></div>
+                <div class="kv"><dt>定位观测年龄</dt><dd class="mono" id="amcl-age">—</dd></div>
+                <div class="kv"><dt>位置 / 航向标准差</dt><dd class="mono" id="amcl-quality">—</dd></div>
+                <div class="kv"><dt>相对执行参考的修正</dt><dd class="mono" id="amcl-correction">—</dd></div>
+              </dl>
+              <small>质量要求：3 个不同扫描时刻稳定，位置标准差 ≤10 cm、航向 ≤5°。</small>
+              <small>蓝色箭头为执行位置，洋红描边为 AMCL 观测。累计修正达 20 cm 或 10° 时，停稳后更新参考并重规划。</small>
+              <small>置0会停止 AMCL 跟踪，按填写的起点和车头切换为手动位姿。</small>
+            </div>
+          </div>
+        </section>
+        <section class="card">
+          <div class="cardhead"><h2>2 · 目标与预览</h2><span class="pill" id="busy" hidden>处理中</span></div>
+          <div class="body">
+            <div class="fields two"><label>目标 X（m）<input id="goal-x" type="number" step=".01" inputmode="decimal"></label><label>目标 Y（m）<input id="goal-y" type="number" step=".01" inputmode="decimal"></label></div>
+            <div class="actions"><button id="preview" type="button" disabled>预览</button><button id="start" type="button" class="primary" disabled>开始</button></div>
+            <p class="summary" id="plan">尚无预览</p><p class="message" id="action-note" role="status" hidden></p>
+          </div>
+        </section>
+        <section class="card">
+          <div class="cardhead"><h2>3 · 任务状态</h2><span class="pill" id="task-phase">待命</span></div>
+          <div class="body"><dl>
+            <div class="kv"><dt>任务编号</dt><dd class="mono" id="task-id">—</dd></div>
+            <div class="kv"><dt>段序</dt><dd id="task-index">—</dd></div>
+            <div class="kv"><dt>段内进度</dt><dd id="task-progress">—</dd></div>
+            <div class="kv"><dt>任务授权剩余</dt><dd id="task-lease">—</dd></div>
+            <div class="kv"><dt>MCU 动作状态</dt><dd id="mcu-phase">待命</dd></div>
+            <div class="kv"><dt>MCU 动作到点</dt><dd id="arrival">未报告</dd></div>
+            <div class="kv" id="map-arrival-row" hidden><dt>地图到点确认</dt><dd id="map-arrival">尚未验证</dd></div>
+            <div class="kv" id="map-distance-row" hidden><dt>AMCL 距目标</dt><dd class="mono" id="map-distance">—</dd></div>
+            <div class="kv"><dt>STOP 回应</dt><dd id="stop-ack">—</dd></div>
+            <div class="kv"><dt>实测停稳</dt><dd id="stop-proof">—</dd></div>
+          </dl>
+          <p class="message" id="goal-status" role="status" hidden></p>
+          <p class="message" id="avoidance-status" role="status" hidden></p>
+          <p class="message error" id="task-error" hidden></p><div class="actions" style="margin-top:10px"><button id="stop" type="button" class="stop" disabled>停车</button></div></div>
+        </section>
+        <section class="card" id="communication-card" hidden>
+          <div class="cardhead"><h2>4 · 通信状态</h2><span class="pill" id="feedback-worker">等待反馈</span></div>
+          <div class="body"><dl>
+            <div class="kv"><dt>目标通信频率</dt><dd class="mono" id="feedback-target">—</dd></div>
+            <div class="kv"><dt>通信 / 查询频率</dt><dd class="mono" id="feedback-rate">—</dd></div>
+            <div class="kv"><dt>真实轮速样本</dt><dd class="mono" id="feedback-samples">—</dd></div>
+            <div class="kv"><dt>应答时延 中位 / P99</dt><dd class="mono" id="feedback-latency">—</dd></div>
+            <div class="kv"><dt>最大发送间隔</dt><dd class="mono" id="feedback-gap">—</dd></div>
+            <div class="kv"><dt>缓存读取延迟</dt><dd class="mono" id="feedback-consumer">—</dd></div>
+            <div class="kv"><dt>查询丢失 / 缓存遗漏</dt><dd class="mono" id="feedback-loss">—</dd></div>
+          </dl><small>查询目标 50 Hz；MCU 真实轮速采样约 20 Hz。控制命令也会返回反馈。</small></div>
+        </section>
+        <section class="card" id="imu-card" hidden>
+          <div class="cardhead"><h2>5 · IMU 角速度</h2><span class="pill" id="imu-status">等待数据</span></div>
+          <div class="body"><dl>
+            <div class="kv"><dt>样本年龄</dt><dd class="mono" id="imu-age">—</dd></div>
+            <div class="kv"><dt>车体 X 轴（横滚）</dt><dd class="mono" id="imu-x">—</dd></div>
+            <div class="kv"><dt>车体 Y 轴（俯仰）</dt><dd class="mono" id="imu-y">—</dd></div>
+            <div class="kv"><dt>车体 Z 轴（偏航）</dt><dd class="mono" id="imu-z">—</dd></div>
+            <div class="kv" id="ekf-heading-row" hidden><dt>EKF 融合航向角（局部）</dt><dd class="mono" id="ekf-heading">等待数据</dd></div>
+          </dl>
+          <dl id="move-control-data" hidden>
+            <div class="kv"><dt>直行纠偏</dt><dd id="move-control-phase">等待直行段</dd></div>
+            <div class="kv"><dt>航向误差</dt><dd class="mono" id="move-heading-error">—</dd></div>
+            <div class="kv"><dt>横向偏差</dt><dd class="mono" id="move-cross-error">—</dd></div>
+            <div class="kv"><dt>轮间差速给定</dt><dd class="mono" id="move-differential">—</dd></div>
+          </dl>
+          <div class="actions" id="ekf-turn-controls" style="margin-top:10px" hidden>
+            <button id="ekf-turn-left" type="button" disabled>EKF 左转 90°</button>
+            <button id="ekf-turn-right" type="button" disabled>EKF 右转 90°</button>
+          </div>
+          <p class="message" id="ekf-turn-status" role="status" hidden></p></div>
+        </section>
+      </aside>
+      <section class="card costmap" aria-labelledby="costmap-title">
+        <div class="cardhead"><h2 id="costmap-title">导航代价地图</h2><a id="costmap-open" target="_blank" rel="noopener" hidden>查看原图</a></div>
+        <div class="costmap-content">
+          <div class="costmap-box"><canvas id="costmap-view" role="img" aria-label="基础代价地图与实时雷达障碍" hidden></canvas><p id="costmap-note">等待代价地图</p></div>
+          <div class="map-foot">
+            <div class="legend costmap-legend" aria-label="代价地图图例">
+              <span><i class="occupied"></i>障碍</span><span><i class="inflated"></i>转向空间不足</span>
+              <span><i class="unknown"></i>未知区</span><span><i class="free"></i>可通行</span>
+              <span id="costmap-radar-legend" hidden><i class="radar"></i>雷达障碍</span>
+            </div>
+            <span>直行按 40 × 35 cm 矩形检查，灰色标示转向所需空间</span>
+          </div>
+        </div>
+      </section>
+      <section class="card dock" aria-labelledby="dock-title">
+        <div class="cardhead"><h2 id="dock-title">倒车画面</h2><span id="dock-age" class="pill">等待画面</span></div>
+        <div class="body"><strong>后视预览（可能延迟）</strong><img id="dock-image" class="dock-image" alt="后视相机预览，未镜像" width="640" height="480">
+          <p id="dock-camera-status" class="dock-status" role="status">等待相机</p>
+          <p id="dock-observation" class="mono">标签及位姿：等待观测</p>
+          <p id="dock-phase" class="message">回桩待命</p>
+          <p id="dock-plan" class="mono">尚无倒车计划</p>
+          <div class="fields"><label>桩 X（m）<input id="dock-x" type="number" step=".01" value="-0.5"></label><label>桩 Y（m）<input id="dock-y" type="number" step=".01" value="0"></label><label>桩朝空地方向（°）<input id="dock-yaw" type="number" step="1" value="0"></label></div>
+          <button id="dock-save" type="button" disabled>保存当前地图桩位</button>
+          <p>地图标记：棕色为桩，绿色为等待点，橙色为轮轴终点。先驶到桩前0.70米；停稳搜索ID1后只规划一次转向和连续倒车。轮轴距桩平面0.25米，不追加末端转向或拍照。</p>
+          <div id="dock-reference" hidden>
+            <strong id="dock-reference-label">本步参考照片</strong>
+            <img id="dock-reference-image" class="dock-image" alt="本步停稳拍摄的参考照片，非实时画面" width="640" height="480" hidden>
+            <p id="dock-reference-status" class="message">等待参考照片</p>
+          </div>
+          <p id="dock-task" class="message">视觉对准待命</p>
+          <small>后方近场不在雷达保护范围内，操作时须清空后方并人工看护。预览可能延迟；搜索时停稳拍照，识别后一次规划、连续倒车，末端仅确认停稳，不再复拍或微调。</small>
+          <div class="actions"><button id="dock-start" type="button" class="primary" disabled>开始回桩</button></div>
+          <div class="actions"><button id="dock-reverse" type="button" disabled>拍摄 ID1 后倒退至镜头 10 厘米</button></div>
+          <small>调试倒车：按停稳时的一张ID1照片估算直退距离，不转向、不走地图等待点；途中不再要求标签可见，停稳后结束。距离由 MCU 轮式里程计控制，IMU/EKF用于融合显示，不做行驶中纠偏，实际10厘米仍需尺量。若拍到的距离已不足10厘米，不再倒车，也不自动前进。</small>
+        </div>
+      </section>
+    </div>
+  </main>
+  <script>
+  (() => {
+    'use strict';
+    const $ = id => document.getElementById(id);
+    const canvas = $('map'), ctx = canvas.getContext('2d');
+    const costmapCanvas = $('costmap-view'), costmapCtx = costmapCanvas.getContext('2d');
+    const costmapNote = $('costmap-note'), costmapOpen = $('costmap-open');
+    const seedFields = ['seed-x','seed-y','seed-yaw'].map($);
+    const goalFields = ['goal-x','goal-y'].map($);
+    const phaseNames = {idle:'待命',uploading:'上传队列',ready:'READY',starting:'启动中',arming:'使能中',move:'直行',turn:'转向',barrier:'段间停车',stopping:'停车中',complete:'已完成',failed:'失败',unknown:'未知'};
+    const avoidanceNames = {watching:'监测路线',stopping:'遇障停车',replanning:'重规划中',waiting:'停车等待',resuming:'继续行驶',cancelled:'避障已结束'};
+    const locNames = {amcl:'AMCL 已定位',manual:'手动位姿',unlocalized:'未定位'};
+    const trackingNames = {initializing:'AMCL 初始化',tracking:'AMCL 持续定位',odom_fallback:'里程计推算',manual:'手动位姿',unlocalized:'未定位'};
+    const goalPhaseNames = {idle:'待命',executing:'执行中',replanning:'地图重规划中',unverified:'地图到点待验证',complete:'地图到点已确认',cancelled:'已取消'};
+    let state = {connected:false}, image = null, imageKey = '', view = null;
+    let costmapImage = null, costmapKey = '', costmapError = false;
+    let selectionMode = 'goal', drag = null, prepared = null, action = null, stopping = false;
+    let ekfTurnError = '';
+    let dockConfigKey = '';
+    const finite = Number.isFinite;
+    const angle = n => Math.atan2(Math.sin(n),Math.cos(n));
+    const poseText = pose => `(${pose.x.toFixed(3)}, ${pose.y.toFixed(3)}) m · ${(pose.yaw*180/Math.PI).toFixed(1)}°`;
+    const point = values => values.every(finite) ? {x:values[0],y:values[1]} : null;
+    const goal = () => point(goalFields.map(input => input.valueAsNumber));
+    function seed() {
+      const values = seedFields.map(input => input.valueAsNumber);
+      return values.every(finite) ? {x:values[0],y:values[1],yaw:angle(values[2]*Math.PI/180)} : null;
+    }
+    // 地图原点可能带旋转；绘制和鼠标选点使用互逆坐标变换。
+    function screen(p, projection=view) {
+      const {map,left,top,scale} = projection;
+      const [ox,oy,yaw] = map.origin, c=Math.cos(yaw),s=Math.sin(yaw);
+      const x=p.x-ox,y=p.y-oy;
+      return {x:left+scale*(c*x+s*y)/map.resolution,
+        y:top+scale*(map.height-(-s*x+c*y)/map.resolution)};
+    }
+    function world(event) {
+      const {map,left,top,scale} = view;
+      const rect=canvas.getBoundingClientRect();
+      const u=(event.clientX-rect.left-left)/scale, v=(event.clientY-rect.top-top)/scale;
+      if(u<0 || v<0 || u>=map.width || v>=map.height) return null;
+      const [ox,oy,yaw]=map.origin,c=Math.cos(yaw),s=Math.sin(yaw);
+      const x=u*map.resolution,y=(map.height-v)*map.resolution;
+      return {x:ox+c*x-s*y,y:oy+s*x+c*y};
+    }
+    function line(points,color,pattern=[]) {
+      if(!points || points.length<2) return;
+      ctx.beginPath();ctx.strokeStyle=color;ctx.lineWidth=2.6;ctx.setLineDash(pattern);
+      points.forEach((p,i) => {const q=screen(p);if(i)ctx.lineTo(q.x,q.y);else ctx.moveTo(q.x,q.y);});
+      ctx.stroke();ctx.setLineDash([]);
+    }
+    function marker(p,color,heading,opacity=1,outline=false) {
+      if(!p) return;
+      const q=screen(p);
+      ctx.save();ctx.translate(q.x,q.y);ctx.globalAlpha=opacity;
+      ctx.fillStyle=color;ctx.strokeStyle=outline?color:'white';ctx.lineWidth=outline?2.2:1.6;ctx.beginPath();
+      if(heading){
+        ctx.rotate(view.map.origin[2]-p.yaw);
+        if(outline) ctx.scale(1.45,1.45);
+        ctx.moveTo(13,0);ctx.lineTo(-7,7);ctx.lineTo(-4,0);ctx.lineTo(-7,-7);ctx.closePath();
+      }else ctx.arc(0,0,6,0,2*Math.PI);
+      if(!outline) ctx.fill();
+      ctx.stroke();ctx.restore();
+    }
+    function drawBase(surface, context, background, map) {
+      const w=surface.clientWidth,h=surface.clientHeight,dpr=window.devicePixelRatio||1;
+      if(surface.width!==Math.round(w*dpr)||surface.height!==Math.round(h*dpr)){
+        surface.width=Math.round(w*dpr);surface.height=Math.round(h*dpr);
+      }
+      context.setTransform(dpr,0,0,dpr,0,0);context.clearRect(0,0,w,h);
+      if(!background) return null;
+      const scale=Math.min(w/map.width,h/map.height);
+      const left=(w-map.width*scale)/2,top=(h-map.height*scale)/2;
+      context.imageSmoothingEnabled=false;
+      context.drawImage(background,left,top,map.width*scale,map.height*scale);
+      return {map,scale,left,top};
+    }
+    function clipMap(context, {map,scale,left,top}) {
+      context.beginPath();context.rect(left,top,map.width*scale,map.height*scale);context.clip();
+    }
+    function drawRadar(context, projection, points, size) {
+      context.fillStyle='#e45b30';
+      for(const point of points){
+        const p=screen(point,projection);
+        context.fillRect(p.x-size/2,p.y-size/2,size,size);
+      }
+    }
+    // 雷达点仅在连接和源数据新鲜时显示，避免展示过期观测。
+    function draw() {
+      const map=state.map;
+      const points=state.connected===true && state.source_fresh===true ? state.avoidance?.points||[] : [];
+      if(!costmapCanvas.hidden){
+        const projection=drawBase(costmapCanvas,costmapCtx,costmapImage,map);
+        costmapCtx.save();clipMap(costmapCtx,projection);
+        drawRadar(costmapCtx,projection,points,2.5);
+        costmapCtx.restore();
+      }
+      const background=map && state.map_image_available===true && imageKey===map.pgm_sha256 ? image : null;
+      view=drawBase(canvas,ctx,background,map);
+      if(!view) return;
+      ctx.save();clipMap(ctx,view);
+      drawRadar(ctx,view,points,3.5);
+      line(state.trail,'#16866d');
+      const route=state.preview||state.route;
+      if(route) line(route.path,'#3767ea',[6,4]);
+      marker(seed(),'#7c45ac',true);marker(goal(),'#d58626',false);
+      const loc=state.localization||{};
+      if(loc.continuous && !['manual','unlocalized'].includes(loc.tracking_state)){
+        marker(loc.amcl_pose,'#b43099',true,state.connected===true && loc.tracking_state==='tracking'?1:.28,true);
+      }
+      marker(state.source_fresh===false?null:state.pose,'#245bd4',true);
+      if(state.dock?.sites){
+        marker(state.dock.sites.station,'#955d36',true);
+        marker(state.dock.sites.waiting,'#16866d',false);
+        marker(state.dock.plan?.target_map||state.dock.sites.axle_target,'#d58626',false);
+      }
+      ctx.restore();
+    }
+    // 图像异步加载后仍核对地图身份，避免旧图覆盖当前图。
+    function loadMap() {
+      const map=state.map;
+      if(!map || state.map_image_available!==true || imageKey===map.pgm_sha256) return;
+      image=null;imageKey=map.pgm_sha256;
+      const next=new Image();
+      next.onload=() => {
+        if(imageKey!==map.pgm_sha256) return;
+        if(next.naturalWidth===map.width && next.naturalHeight===map.height) image=next;
+        render();
+      };
+      next.onerror=() => { if(imageKey===map.pgm_sha256){imageKey='';render();} };
+      next.src='/map.png?v='+encodeURIComponent(map.pgm_sha256);
+    }
+    function loadCostmap() {
+      const map = state.map;
+      if (!map || state.connected!==true || state.costmap_image_available!==true || costmapKey===map.map_id) return;
+      costmapKey=map.map_id;
+      costmapError=false;
+      costmapImage=null;
+      const next=new Image();
+      next.onload=() => {
+        if (costmapKey!==map.map_id) return;
+        if (next.naturalWidth===map.width && next.naturalHeight===map.height) {
+          costmapImage=next;
+          costmapOpen.href=next.src;
+        } else {
+          costmapError=true;
+        }
+        render();
+      };
+      next.onerror=() => {
+        if (costmapKey!==map.map_id) return;
+        costmapKey='';
+        costmapError=true;
+        render();
+      };
+      next.src='/costmap.png?v='+encodeURIComponent(map.map_id);
+    }
+    function note(text,error=false) {
+      const node=$('action-note');node.hidden=!text;node.textContent=text;
+      node.className='message'+(error?' error':'');
+    }
+    function render() {
+      const online=state.connected===true, map=state.map, ready=state.mode==='ready';
+      const matched=state.map_image_available===true && image && map && imageKey===map.pgm_sha256;
+      const costmapAvailable=state.costmap_image_available===true && map;
+      const costmapVisible=Boolean(costmapAvailable && costmapImage && costmapKey===map.map_id);
+      costmapCanvas.hidden=!costmapVisible;
+      costmapOpen.hidden=!costmapVisible;
+      costmapNote.hidden=costmapVisible;
+      costmapNote.textContent=!costmapAvailable?'等待代价地图':costmapError?'代价地图加载失败':'正在加载代价地图';
+      const editable=online && matched && Boolean(state.csrf_token) && !action && !stopping;
+      const loc=state.localization||{}, task=state.task||{}, preview=state.preview, route=preview||state.route;
+      const mapGoal=state.goal, continuous=loc.continuous===true;
+      const tracking=continuous && online && loc.tracking_state==='tracking';
+      const avoidance=online ? state.avoidance : null;
+      const camera=online?state.camera:null, dock=state.dock||{};
+      const fresh=camera?.fresh===true && !frameFailed && frameReceived!==null && performance.now()-frameReceived<1000;
+      $('dock-age').textContent=!fresh?'预览过期或不可用':finite(camera?.age_ms)?`预览读取年龄 · ${camera.age_ms.toFixed(0)} ms`:'等待画面';
+      $('dock-camera-status').textContent=online?(camera?.reason||'后视相机未接入'):'RK 连接断开，画面已过期';
+      const metric=(v,unit)=>finite(v)?`${v.toFixed(3)} ${unit}`:'—';
+      $('dock-observation').textContent=fresh?`ID ${camera.tag_id??'—'} · 距离 ${metric(camera.distance_m,'m')} · 轮轴左偏 ${metric(camera.lateral_m,'m')} · 朝向 ${metric(camera.yaw_deg,'°')}`:'标签及位姿：画面过期或不可用';
+      const dockPhases={approaching:'驶向等待点',capturing:'停稳拍照中',searching:'搜索ID1',turning:'一次初始转向',backing:'连续倒车中',uploading:'上传动作',starting:'启动动作',moving:'单步验收中',stopping:'等待实测停稳',complete:'倒车计划执行完成，已停稳',step_complete:'单步完成，已确认停稳',failed:'回桩已结束',cancelled:'回桩已取消'};
+      $('dock-phase').textContent=online?(dockPhases[dock.phase]||'视觉对准待命'):'RK 连接断开';
+      updateReference(online ? dock.photo_id : null);
+      $('dock-task').textContent=dock.message||'视觉对准待命';
+      $('dock-plan').textContent=dock.plan?`初转 ${(dock.plan.turn_rad*180/Math.PI).toFixed(1)}° · 连续倒车 ${dock.plan.reverse_m.toFixed(3)} m · RK预算 ${dock.plan.budget_s} s`:
+        `搜索累计实测角：${finite(dock.search_angle_deg)?dock.search_angle_deg.toFixed(1):'—'}°`;
+      $('dock-start').disabled=!online||!state.csrf_token||state.can_dock!==true||Boolean(action)||stopping;
+      $('dock-reverse').disabled=!online||!state.csrf_token||state.can_dock_step!==true||Boolean(action)||stopping;
+      const config=dock.config, key=JSON.stringify(config);
+      if(config && dockConfigKey!==key){
+        $('dock-x').value=config.x;$('dock-y').value=config.y;$('dock-yaw').value=config.yaw*180/Math.PI;
+        dockConfigKey=key;
+      }
+      $('dock-save').disabled=!online||!state.csrf_token||!state.can_prepare||Boolean(action)||stopping;
+      $('map-radar-legend').hidden=!avoidance;
+      $('costmap-radar-legend').hidden=!avoidance;
+      const avoidanceStatus=$('avoidance-status');
+      avoidanceStatus.hidden=!avoidance;
+      const avoidanceText=avoidance && ['避障测试',avoidanceNames[avoidance.phase],
+        avoidance.replans ? `已重规划 ${avoidance.replans} 次` : '',avoidance.message].filter(Boolean).join(' · ');
+      if(avoidanceStatus.textContent!==(avoidanceText||'')) avoidanceStatus.textContent=avoidanceText||'';
+      const canPrepare=editable && state.can_prepare===true;
+      $('connection').textContent=online?'RK 已连接':'RK 未连接';$('connection').className='pill'+(online?' on':'');
+      $('run-mode').textContent=ready?'静止验收：上传至 READY':state.mode==='drive'?'行驶模式':'模式待确认';
+      $('busy').hidden=!(state.busy||action||stopping);
+      $('offline').hidden=online && (!map || state.map_image_available===true);
+      $('offline').textContent=online?'网页地图与 RK 当前地图不匹配，无法在图上准备任务。':(state.error||'等待 RK 状态。断开时图中位姿为最近一次快照。');
+      $('map-help').textContent=!matched?'等待已校验地图':selectionMode==='seed'?'按下设起点，拖动指向车头方向':'点击地图选择目标，不会启动机器人';
+      $('map-details').textContent=map?`${map.width} × ${map.height} · ${map.resolution.toFixed(3)} m/格`:'等待地图信息';
+      $('pick-goal').setAttribute('aria-pressed',String(selectionMode==='goal'));
+      $('pick-seed').setAttribute('aria-pressed',String(selectionMode==='seed'));
+      $('localization').textContent=continuous?(!online?'连接断开':trackingNames[loc.tracking_state]||'未定位'):(locNames[loc.mode]||'未定位');
+      $('localization').className='pill'+(tracking?' on':'');
+      $('localization-reason').textContent=loc.reason||'';
+      $('localize').textContent=continuous?'AMCL定位并跟踪':'单次定位';
+      $('amcl-tracking').hidden=!continuous;
+      const observation=continuous && !['manual','unlocalized'].includes(loc.tracking_state) ? loc.amcl_pose : null;
+      $('amcl-legend').hidden=!observation;
+      $('amcl-legend-label').textContent=tracking?'AMCL 观测':'AMCL 上次观测（已过期）';
+      $('vehicle-legend').textContent=continuous?'执行位置 / 预览':'车辆 / 预览';
+      $('amcl-pose').textContent=observation?`${tracking?'':'上次观测：'}${poseText(observation)}`:'—';
+      $('amcl-age').textContent=observation && finite(loc.amcl_age_ms)?`${loc.amcl_age_ms.toFixed(0)} ms${tracking?'':' · 已过期'}`:'—';
+      $('amcl-quality').textContent=observation && [loc.sigma_x_m,loc.sigma_y_m,loc.sigma_yaw_rad].every(finite)
+        ? `${(loc.sigma_x_m*100).toFixed(1)} / ${(loc.sigma_y_m*100).toFixed(1)} cm · ${(loc.sigma_yaw_rad*180/Math.PI).toFixed(1)}°`:'—';
+      $('amcl-correction').textContent=observation && [loc.correction_distance_m,loc.correction_yaw_rad].every(finite)
+        ? `${(loc.correction_distance_m*100).toFixed(1)} cm · ${(loc.correction_yaw_rad*180/Math.PI).toFixed(1)}°`:'—';
+      const pose=state.source_fresh===false?null:state.pose;
+      $('pose').textContent=pose?`${online?'地图位姿':'上次位姿'}：${poseText(pose)}`:'当前位置尚未建立';
+      $('local-pose').textContent=pose && state.local_pose?`置零坐标：${poseText(state.local_pose)}`:'';
+      $('localize').disabled=!canPrepare||!seed()||state.can_localize===false;$('zero').disabled=!canPrepare||!seed();
+      $('preview').disabled=!canPrepare||!goal()||!pose;
+      $('start').textContent=ready?'上传至 READY':'开始';
+      $('start').disabled=!editable||state.can_start!==true||!preview||prepared!==preview.id;
+      $('stop').disabled=!online||!state.csrf_token||state.can_stop!==true||stopping;
+      [...seedFields,...goalFields].forEach(input=>{input.disabled=Boolean(action);});
+      const crc=route && typeof route.queue_crc32==='number'?route.queue_crc32.toString(16).padStart(8,'0'):route?.queue_crc32;
+      $('plan').textContent=!route?'尚无预览':route.no_motion?'目标已在容差内，无需上传动作':
+        `${preview?'预览':'已提交路线'} · ${route.segments.length} 段 · 预计 ${route.nominal_duration_s.toFixed(1)} s · CRC32 ${crc ?? '—'}`;
+      const obstaclePause=['waiting','replanning','resuming'].includes(avoidance?.phase)
+        && task.phase==='failed' && task.stop_verified===true && task.error==='MCU 错误 1 / 驱动 0';
+      const mapPause=['replanning','unverified','complete','cancelled'].includes(mapGoal?.phase)
+        && task.phase==='failed' && task.stop_verified===true && task.error==='MCU 错误 1 / 驱动 0';
+      const dockFinished=['complete','step_complete'].includes(dock.phase) && task.arrival===true
+        && task.phase==='failed' && task.stop_verified===true && task.error==='MCU 错误 1 / 驱动 0';
+      const taskError=obstaclePause||mapPause||dockFinished?'':task.error;
+      const mcuPhase=phaseNames[task.phase]||task.phase||'待命';
+      const mapPhase=mapGoal && ['replanning','unverified','complete','cancelled'].includes(mapGoal.phase)
+        ? goalPhaseNames[mapGoal.phase]:null;
+      $('task-phase').textContent=taskError?mcuPhase:
+        mapPhase||(dockFinished?(dock.phase==='step_complete'?'单步完成':'倒车计划完成'):
+          obstaclePause?'遇障暂停':mcuPhase);
+      $('mcu-phase').textContent=mcuPhase;
+      if(dockFinished) $('dock-task').textContent=dock.message+'；MCU原始取消码1来自收尾STOP';
+      $('task-id').textContent=task.id??'—';
+      $('task-index').textContent=task.count?`${Math.min(task.index+1,task.count)} / ${task.count}`:'—';
+      $('arrival').textContent=task.arrival?'已报告到点':'未报告';
+      $('map-arrival-row').hidden=!continuous;
+      $('map-arrival').textContent=mapGoal?.map_arrived===true?'已确认（≤10 cm）':mapGoal?.map_arrived===false?'尚未到点':
+        mapGoal?.phase==='unverified'?'动作完成，地图到点未验证':mapGoal?.phase==='cancelled'?'已取消':'尚未验证';
+      $('map-distance-row').hidden=!continuous;
+      $('map-distance').textContent=tracking && finite(mapGoal?.distance_m)?`${(mapGoal.distance_m*100).toFixed(1)} cm`:'—';
+      $('goal-status').hidden=!continuous||!mapGoal?.reason;
+      $('goal-status').textContent=mapGoal?.reason||'';
+      $('stop-ack').textContent=task.stop_ack==null?'—':task.stop_ack?'已收到':'未收到';
+      $('stop-proof').textContent=task.stop_verified==null?'—':task.stop_verified?'已确认':'尚未确认';
+      $('task-progress').textContent=!finite(task.progress)?'—':task.phase==='move'?`${task.progress.toFixed(3)} m`:
+        task.phase==='turn'?`${(task.progress*180/Math.PI).toFixed(1)}°`:'—';
+      $('task-lease').textContent=finite(task.lease_remaining_s)?`${task.lease_remaining_s.toFixed(1)} s`:'—';
+      $('task-error').textContent=taskError||'';$('task-error').hidden=!taskError;
+      const comm=state.communication;
+      $('communication-card').hidden=!comm;
+      if(comm){
+        const number=(value,unit)=>finite(value)?`${value.toFixed(1)} ${unit}`:'—';
+        const current=online && comm.connected===true && comm.worker_alive===true;
+        $('feedback-worker').textContent=current?'独立查询中':'查询已断开';
+        $('feedback-worker').className='pill'+(current?' on':'');
+        $('feedback-target').textContent=number(comm.target_hz,'Hz');
+        $('feedback-rate').textContent=current?`${number(comm.send_rate_hz,'Hz')} / ${number(comm.query_rate_hz,'Hz')}`:'—';
+        $('feedback-samples').textContent=current?number(comm.real_sample_rate_hz,'Hz'):'—';
+        $('feedback-latency').textContent=current?`${number(comm.reply_latency_ms?.median,'ms')} / ${number(comm.reply_latency_ms?.p99,'ms')}`:'—';
+        $('feedback-gap').textContent=number(comm.max_send_gap_ms,'ms');
+        $('feedback-consumer').textContent=number(comm.consumer_lag_ms,'ms');
+        $('feedback-loss').textContent=`${comm.dropped_queries ?? '—'} / ${comm.consumer_missed ?? '—'}`;
+      }
+      const imu=state.imu, ekf=state.ekf, ekfTurn=state.ekf_turn;
+      const hasEkfTurn=ekfTurn!=null && state.can_ekf_turn!==undefined;
+      $('imu-card').hidden=imu===undefined && ekf===undefined && !hasEkfTurn;
+      const imuFresh=online && imu?.fresh===true;
+      const rates=imuFresh ? imu.angular_velocity_rad_s : null;
+      $('imu-status').textContent=!online?'连接断开':imuFresh?'数据新鲜':finite(imu?.age_ms)?'数据过期':'等待数据';
+      $('imu-status').className='pill'+(imuFresh?' on':'');
+      $('imu-age').textContent=online && finite(imu?.age_ms)?`${imu.age_ms.toFixed(0)} ms`:'—';
+      for(const axis of ['x','y','z']){
+        const rate=rates?.[axis];
+        $('imu-'+axis).textContent=finite(rate)?`${(rate*180/Math.PI).toFixed(2)} °/s`:'—';
+      }
+      $('ekf-heading-row').hidden=ekf===undefined;
+      const ekfAge=online && finite(ekf?.age_ms)?` · ${ekf.age_ms.toFixed(0)} ms`:'';
+      const heading=ekf?.fresh===true && finite(ekf.yaw_rad)?`${(ekf.yaw_rad*180/Math.PI).toFixed(2)}°`:
+        ekfAge?'数据过期':'等待数据';
+      $('ekf-heading').textContent=online?heading+ekfAge:'连接断开';
+      const moveControl=state.move_control;
+      $('move-control-data').hidden=moveControl?.enabled!==true;
+      $('move-control-phase').textContent=online?(moveControl?.message||'等待直行段'):'连接断开';
+      const moveFresh=online && ekf?.fresh===true && moveControl?.phase==='active';
+      $('move-heading-error').textContent=moveFresh && finite(moveControl.heading_error_rad)
+        ? `${(moveControl.heading_error_rad*180/Math.PI).toFixed(2)}°`:'—';
+      $('move-cross-error').textContent=moveFresh && finite(moveControl.cross_track_m)
+        ? `${(moveControl.cross_track_m*100).toFixed(2)} cm`:'—';
+      $('move-differential').textContent=moveFresh && finite(moveControl.differential_millirpm)
+        ? `${(moveControl.differential_millirpm/1000).toFixed(3)} RPM`:'—';
+      $('ekf-turn-controls').hidden=!hasEkfTurn;
+      const canEkfTurn=hasEkfTurn && online && Boolean(state.csrf_token) && !action && !stopping
+        && state.can_ekf_turn===true;
+      $('ekf-turn-left').disabled=$('ekf-turn-right').disabled=!canEkfTurn;
+      const turnStatus=$('ekf-turn-status');
+      const turnProgress=online && ekfTurn?.direction && finite(ekfTurn.turned_deg)
+        ? `本次融合转角 ${ekfTurn.turned_deg.toFixed(1)}°` : '';
+      const turnMessage=action==='ekf-turn'?'正在提交转向请求。':
+        [online?ekfTurn?.message:'',turnProgress,ekfTurnError].filter(Boolean).join(' ');
+      if(turnStatus.textContent!==turnMessage) turnStatus.textContent=turnMessage;
+      turnStatus.hidden=!hasEkfTurn||!turnMessage;
+      turnStatus.className='message'+(ekfTurnError||ekfTurn?.phase==='failed'?' error':'');
+      draw();
+    }
+    // 状态轮询只读取 RK 状态；实际动作由用户提交。
+    async function poll() {
+      try {
+        const response=await fetch('/api/state',{cache:'no-store'});
+        const next=await response.json();
+        if(!response.ok) throw new Error(next.error||'无法读取 RK 状态');
+        state=next.connected===false && !next.map ? {...state,...next} : next;
+        loadMap();
+        loadCostmap();
+      } catch(error) {
+        state={...state,connected:false,error:error.message};
+      } finally {
+        render();window.setTimeout(poll,650);
+      }
+    }
+    let frameUrl=null, frameReceived=null, frameFailed=true;
+    let referenceId=null, referenceUrl=null, referenceLoading=null;
+    function updateReference(photoId) {
+      const id=Number.isSafeInteger(photoId) && photoId>0 ? photoId : null;
+      const box=$('dock-reference'), image=$('dock-reference-image');
+      box.hidden=id===null;
+      if(id===null) {
+        referenceId=null;
+        image.hidden=true;
+        if(referenceUrl) {URL.revokeObjectURL(referenceUrl);referenceUrl=null;}
+        return;
+      }
+      $('dock-reference-label').textContent=`本步参考照片 #${id}（停稳拍摄，非实时）`;
+      if(referenceId===id && referenceUrl) return;
+      image.hidden=true;
+      $('dock-reference-status').textContent='正在读取本步参考照片';
+      if(referenceLoading===id) return;
+      referenceLoading=id;
+      fetch('/api/dock/reference.jpg?photo_id='+id,{cache:'no-store'})
+        .then(response=>{if(!response.ok) throw new Error('reference unavailable');return response.blob();})
+        .then(blob=>{
+          if(!state.connected || state.dock?.photo_id!==id) return;
+          const next=URL.createObjectURL(blob);
+          if(referenceUrl) URL.revokeObjectURL(referenceUrl);
+          referenceUrl=next;referenceId=id;image.src=next;image.hidden=false;
+          $('dock-reference-status').textContent='该照片用于本步计算，执行中不会实时更新。';
+        })
+        .catch(()=>{if(state.connected && state.dock?.photo_id===id) $('dock-reference-status').textContent='参考照片暂不可用';})
+        .finally(()=>{if(referenceLoading===id) referenceLoading=null;});
+    }
+    async function pollFrame() {
+      const controller=new AbortController(), timeout=window.setTimeout(()=>controller.abort(),3000);
+      try {
+        const response=await fetch('/api/dock/frame.jpg',{cache:'no-store',signal:controller.signal});
+        if(!response.ok) throw new Error('frame unavailable');
+        const blob=await response.blob(), next=URL.createObjectURL(blob), previous=frameUrl;
+        $('dock-image').src=next;frameUrl=next;frameReceived=performance.now();frameFailed=false;
+        if(previous) URL.revokeObjectURL(previous);
+      } catch(error) {
+        frameFailed=true;
+      } finally {render();window.clearTimeout(timeout);window.setTimeout(pollFrame,200);}
+    }
+    // 操作请求携带会话令牌；停车和其他操作各有独立界面状态。
+    async function submit(op,body,buttonId=op) {
+      if($(buttonId).disabled) return;
+      const ekfTurn=op==='ekf-turn';
+      if(op==='stop') stopping=true;
+      else action=op;
+      prepared=null;
+      if(ekfTurn) ekfTurnError='';
+      else note(op==='localize'?(state.localization?.continuous?'正在建立 AMCL 持续定位，请等待 RK 应答。':'正在进行单次定位，请等待 RK 应答。'):'正在提交请求。');
+      render();
+      try {
+        const response=await fetch('/api/'+op,{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':state.csrf_token},body:JSON.stringify(body)});
+        const next=await response.json();
+        if(!response.ok||!('connected' in next)) throw new Error(next.error||'RK 未确认本次请求');
+        if(op==='preview') prepared=next.preview?.id??null;
+        if(ekfTurn) state={...state,ekf_turn:next.ekf_turn,can_ekf_turn:next.can_ekf_turn};
+        else note(op==='stop'?'已提交停车请求，请看实测停稳状态。':'RK 已应答，请查看最新状态。');
+      } catch(error) {
+        if(ekfTurn) ekfTurnError=error.message;
+        else note(error.message,true);
+      }
+      finally {if(op==='stop')stopping=false;else action=null;render();}
+    }
+    function setPoint(fields,p,yaw) {
+      fields[0].value=p.x.toFixed(3);fields[1].value=p.y.toFixed(3);
+      if(yaw!=null)fields[2].value=(yaw*180/Math.PI).toFixed(1);
+      prepared=null;render();
+    }
+    $('pick-goal').onclick=()=>{selectionMode='goal';render();};
+    $('pick-seed').onclick=()=>{selectionMode='seed';render();};
+    [...seedFields,...goalFields].forEach(input=>input.addEventListener('input',()=>{prepared=null;render();}));
+    canvas.addEventListener('pointerdown',event=>{
+      if(!view||action||event.button!==0) return;
+      const p=world(event);if(!p)return;
+      if(selectionMode==='goal'){setPoint(goalFields,p);return;}
+      drag=p;canvas.setPointerCapture(event.pointerId);setPoint(seedFields,p);
+    });
+    canvas.addEventListener('pointermove',event=>{
+      if(!drag||!view)return;
+      const p=world(event);if(p && Math.hypot(p.x-drag.x,p.y-drag.y)>.04) setPoint(seedFields,drag,Math.atan2(p.y-drag.y,p.x-drag.x));
+    });
+    canvas.addEventListener('lostpointercapture',()=>{drag=null;});
+    $('localize').onclick=()=>submit('localize',seed());$('zero').onclick=()=>submit('zero',seed());
+    $('preview').onclick=()=>submit('preview',goal());$('start').onclick=()=>submit('start',{plan_id:prepared});
+    $('stop').onclick=()=>submit('stop',{});
+    $('dock-start').onclick=()=>submit('dock/start',{},'dock-start');
+    $('dock-reverse').onclick=()=>submit('dock/reverse',{},'dock-reverse');
+    $('dock-save').onclick=()=>submit('dock/config',{map_id:state.map.map_id,x:$('dock-x').valueAsNumber,y:$('dock-y').valueAsNumber,yaw:angle($('dock-yaw').valueAsNumber*Math.PI/180)},'dock-save');
+    $('ekf-turn-left').onclick=()=>submit('ekf-turn',{direction:1},'ekf-turn-left');
+    $('ekf-turn-right').onclick=()=>submit('ekf-turn',{direction:-1},'ekf-turn-right');
+    window.addEventListener('resize',draw);
+    render();poll();pollFrame();
+  })();
+  </script>
+</body>
+</html>
