@@ -2,7 +2,7 @@
 
 import argparse
 from collections import Counter
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import asdict, dataclass
 import json
 import math
@@ -15,11 +15,14 @@ import time
 from mcu_v10 import BAUD, canonical_segments, crc16
 
 
+# 文件名沿用 v11，实际请求与回复的线上协议版本为 V12。
 VERSION = 12
 BEGIN, APPEND, COMMIT, START, STOP, RESET, QUERY, RENEW, TELEMETRY = 1, 2, 3, 4, 5, 6, 7, 8, 128
 LEASE_MS = 30000
 TELEMETRY_SIZE = 110
 PERIOD_S = .020
+APPEND_REPLY_TIMEOUT_S = 1.0
+START_REPLY_TIMEOUT_S = 1.0
 MASK32 = 0xFFFFFFFF
 ODOM_INITIALIZED, ODOM_VALID, EXECUTING = 1, 2, 4
 STOP_CONFIRMED, RX_FAULT, COMMITTED, STARTED, ACK_VALID = 16, 32, 64, 128, 256
@@ -103,6 +106,7 @@ def decode_status(raw):
     return value
 
 
+# 按帧头、长度和 CRC 从串口字节流提取完整 V12 回复。
 class ReplyParser:
     def __init__(self):
         self.buffer = bytearray()
@@ -184,15 +188,23 @@ class ReplyTimeout(LinkError):
     pass
 
 
+class RequestCancelled(ValueError):
+    """A request cancelled before any bytes were sent."""
+
+
+# 单个串口 owner 一次只处理一个请求；普通查询可丢样，动作事务不可。
 class RkMaster:
     """One serial owner, one transaction at a time. Ordinary queries may drop."""
 
-    def __init__(self, port, *, reply_timeout=.100, clock=time.monotonic, sleep=time.sleep):
+    def __init__(self, port, *, reply_timeout=.100, clock=time.monotonic, sleep=time.sleep,
+                 send_guard=None, on_send=None, on_reply=None, on_query_timing=None):
         if not math.isfinite(reply_timeout) or reply_timeout <= 0:
             raise ValueError('Reply timeout must be finite and positive')
         self.port = port
         self.reply_timeout = reply_timeout
         self.clock, self.sleep = clock, sleep
+        self.send_guard, self.on_send, self.on_reply = send_guard, on_send, on_reply
+        self.on_query_timing = on_query_timing
         self.parser = ReplyParser()
         self.lock = threading.Lock()
         self.latest = None
@@ -203,6 +215,7 @@ class RkMaster:
         self.ignored = Counter(unmatched_ack=0, stale_reply=0)
         self.failed = False
 
+    # 回复须匹配请求号、会话和接受水位；动作结果不确定时关闭会话。
     def _exchange(self, kind, *, task=0, extra=b'', discover=False, start_before=None, drop_missing=False):
         if self.failed:
             raise LinkError('Owner closed to new requests after an uncertain transaction')
@@ -230,18 +243,42 @@ class RkMaster:
         while now < earliest:
             self.sleep(earliest - now)
             now = self.clock()
-        sent_at = self.clock()
-        if start_before is not None and sent_at >= start_before:
-            return None
-        self.last_sent, self.sent = sent_at, self.sent + 1
-        details = dict(opcode=kind, request=request, request_hex=packet.hex(), sent_at=sent_at)
-        deadline = sent_at + self.reply_timeout
+        details = dict(opcode=kind, request=request, request_hex=packet.hex())
+        reply_timeout = self.reply_timeout
+        if kind == APPEND:
+            reply_timeout = max(reply_timeout, APPEND_REPLY_TIMEOUT_S)
+        elif kind == START:
+            reply_timeout = max(reply_timeout, START_REPLY_TIMEOUT_S)
+        trace = self.on_query_timing if kind == QUERY else None
         exchange = None
         try:
-            written = self.port.write(packet)
-            details['bytes_written'] = written
-            if written != len(packet):
-                raise LinkError('Partial serial write, command outcome unknown', details=details)
+            if trace is not None:
+                trace('cadence_ready', request, self.clock())
+            # STOP acceptance and the actual write share a short gate. Waiting for
+            # cadence or ACK happens outside it, so a queued START can be cancelled.
+            with self.send_guard(kind) if self.send_guard is not None else nullcontext():
+                sent_at = self.clock()
+                if start_before is not None and sent_at >= start_before:
+                    return None
+                self.last_sent, self.sent = sent_at, self.sent + 1
+                details['sent_at'] = sent_at
+                deadline = sent_at + reply_timeout
+                if trace is not None:
+                    trace('write_started', request, sent_at)
+                try:
+                    written = self.port.write(packet)
+                except TimeoutError:
+                    if trace is not None:
+                        trace('write_returned', request, self.clock())
+                    if not drop_missing:
+                        raise
+                    # A timed-out write can still deliver a QUERY. Honor only an on-time matching ACK.
+                else:
+                    if trace is not None:
+                        trace('write_returned', request, self.clock())
+                    details['bytes_written'] = written
+                    if written != len(packet):
+                        raise LinkError('Partial serial write, command outcome unknown', details=details)
             while self.clock() < deadline:
                 data = self.port.read(max(1, TELEMETRY_SIZE - len(self.parser.buffer)))
                 arrived = self.clock()
@@ -269,6 +306,12 @@ class RkMaster:
                         if accepted == request:
                             self._dropped_request = None
                     self.latest = exchange
+                    if trace is not None:
+                        parsed_at = self.clock()
+                        trace('read_returned', request, arrived)
+                        trace('parsed', request, parsed_at)
+                    if self.on_reply is not None:
+                        self.on_reply(exchange)
                     if value.ack_result:
                         raise Rejected('MCU rejected opcode {} with result {}'.format(kind, value.ack_result),
                                        exchange, details=details)
@@ -277,8 +320,12 @@ class RkMaster:
                 # The next request must not accept a late ACK for this sample.
                 self._dropped_request = request
                 self.dropped_queries += 1
+                if trace is not None:
+                    trace('timeout', request, self.clock())
                 return None
             raise ReplyTimeout('Timed out without a matching V12 reply', exchange, details=details)
+        except RequestCancelled:
+            raise
         except Rejected:
             if discover:
                 self.failed = True
@@ -291,16 +338,26 @@ class RkMaster:
         except BaseException:
             self.failed = True
             raise
+        finally:
+            # Shared diagnostics can wait for a reader. Keep that wait out of
+            # both the serial write gate and the reply window.
+            if self.on_send is not None and 'sent_at' in details:
+                try:
+                    self.on_send(kind, request, sent_at)
+                except BaseException:
+                    self.failed = True
+                    raise
 
     def discover(self):
         with self.lock:
             return self._exchange(QUERY, discover=True)
 
-    def query(self):
+    def query(self, *, start_before=None):
         """Return the current exchange or None for a dropped status sample."""
         with self.lock:
-            return self._exchange(QUERY, drop_missing=True)
+            return self._exchange(QUERY, start_before=start_before, drop_missing=True)
 
+    # 按 BEGIN、逐段 APPEND、COMMIT 上传；COMMIT 必须证明队列为 READY。
     def upload(self, document, task=None, *, on_ack=None):
         plan = document if isinstance(document, QueuePlan) else QueuePlan.from_document(document)
         with self.lock:
@@ -356,6 +413,7 @@ class RkMaster:
                 raise LinkError('RENEW ACK did not identify the current task', reply)
             return reply
 
+    # 先取得 STOP 应答，再等待应答之后的新鲜实测零速与停车确认。
     def stop(self, *, proof_timeout=3., on_reply=None):
         if not math.isfinite(proof_timeout) or proof_timeout <= 0:
             raise ValueError('Stop proof timeout must be finite and positive')
@@ -461,9 +519,16 @@ def open_port(device, reply_timeout):
     import serial
     import termios
 
-    port = serial.Serial(port=None, baudrate=BAUD, bytesize=8, parity='N', stopbits=1,
-                         timeout=min(.002, reply_timeout), write_timeout=reply_timeout,
-                         xonxoff=False, rtscts=False, dsrdtr=False, exclusive=True)
+    class RkSerial(serial.Serial):
+        def write(self, data):
+            try:
+                return super().write(data)
+            except serial.SerialTimeoutException as exc:
+                raise TimeoutError(str(exc)) from exc
+
+    port = RkSerial(port=None, baudrate=BAUD, bytesize=8, parity='N', stopbits=1,
+                    timeout=min(.002, reply_timeout), write_timeout=reply_timeout,
+                    xonxoff=False, rtscts=False, dsrdtr=False, exclusive=True)
     port.dtr = False
     port.rts = False
     port.port = device

@@ -197,6 +197,8 @@ class MasterTests(unittest.TestCase):
                          report['fresh_source_replies'] - report['distinct_live_samples'])
         self.assertEqual(report['uart_first_error_7_replies'], report['acknowledged_queries'])
         self.assertAlmostEqual(report['reply_rate_hz'], 50.)
+        self.assertAlmostEqual(report['send_rate_hz'], 50.)
+        self.assertAlmostEqual(report['max_send_gap_ms'], 20.)
         self.assertTrue(all(packet[3] == v11.QUERY for _, packet in port.writes))
 
     def test_no_catch_up_after_slow_reply(self):
@@ -333,6 +335,45 @@ class MasterTests(unittest.TestCase):
         self.assertEqual(master.dropped_queries, 0)
         self.assertTrue(master.failed)
 
+    def test_query_write_timeout_preserves_owner_and_requires_on_time_ack(self):
+        for elapsed in (.05, .12):
+            with self.subTest(elapsed=elapsed):
+                master, port = self.make_master()
+                discovery = master.discover()
+                write = port.write
+
+                def write_then_timeout(packet):
+                    write(packet)
+                    master.sleep(elapsed)
+                    raise TimeoutError('Write timeout')
+
+                with patch.object(port, 'write', write_then_timeout):
+                    reply = master.query()
+                if elapsed > master.reply_timeout:
+                    self.assertIsNone(reply)
+                    self.assertIs(master.latest, discovery)
+                    self.assertEqual(master.dropped_queries, 1)
+                else:
+                    self.assertEqual(reply.request, 1)
+                    self.assertEqual(master.dropped_queries, 0)
+                self.assertFalse(master.failed)
+                self.assertEqual(master.query().request, 2)
+                self.assertEqual(master.ignored['unmatched_ack'], int(reply is None))
+                self.assertEqual(len(port.writes), 3)
+
+    def test_discovery_and_stop_write_timeout_close_without_retry(self):
+        for discover in (True, False):
+            with self.subTest(discover=discover):
+                master, port = self.make_master()
+                if not discover:
+                    master.discover()
+                with patch.object(port, 'write', side_effect=TimeoutError('Write timeout')) as write:
+                    with self.assertRaisesRegex(v11.LinkError, 'Serial exchange failed: Write timeout'):
+                        (master.discover if discover else master.stop)()
+                    write.assert_called_once()
+                self.assertTrue(master.failed)
+                self.assertEqual(master.dropped_queries, 0)
+
     def test_start_and_stop_timeouts_close_without_retry(self):
         discovery = telemetry(task=TASK, state=v11.READY, flags=v11.ACK_VALID | 3 | v11.COMMITTED)
         for opcode in (v11.START, v11.STOP):
@@ -347,6 +388,28 @@ class MasterTests(unittest.TestCase):
                 self.assertTrue(master.failed)
                 self.assertEqual(master.dropped_queries, 0)
                 self.assertEqual([packet[3] for _, packet in port.writes], [v11.QUERY, opcode])
+
+    def test_start_reply_deadline_is_one_second(self):
+        discovery = telemetry(task=TASK, state=v11.READY, flags=v11.ACK_VALID | 3 | v11.COMMITTED)
+        for delay in (.900, 1.001):
+            with self.subTest(delay=delay):
+                def response(index, kind, request, task):
+                    if index == 0:
+                        return [(.014, discovery)]
+                    return [(delay, telemetry(publication_sequence=2, publication_tick_ms=1020,
+                                              task=task, ack_request=request, accepted_request_watermark=request,
+                                              state=3, flags=v11.ACK_VALID | 3 | v11.COMMITTED | v11.STARTED))]
+
+                master, port = self.make_master(response)
+                master.discover()
+                if delay < 1.:
+                    reply = master.start(TASK)
+                    self.assertAlmostEqual(reply.received_at - reply.sent_at, delay)
+                else:
+                    with self.assertRaises(v11.ReplyTimeout) as failure:
+                        master.start(TASK)
+                    self.assertAlmostEqual(port.clock() - failure.exception.details['sent_at'], 1., delta=.0021)
+                self.assertEqual([packet[3] for _, packet in port.writes], [v11.QUERY, v11.START])
 
     def test_stale_ack_is_ignored_but_boot_change_poisoned(self):
         def response(index, kind, request, task):
@@ -403,7 +466,7 @@ class MasterTests(unittest.TestCase):
         self.assertFalse(master.failed)
         self.assertEqual(master.query().request, 8)
 
-    def test_upload_reaches_ready_without_implicit_start_and_serializes_poll(self):
+    def test_upload_accepts_delayed_append_replies_and_serializes_poll(self):
         begin_entered = threading.Event()
         poll_started = threading.Event()
 
@@ -413,7 +476,8 @@ class MasterTests(unittest.TestCase):
                 if not poll_started.wait(1):
                     raise RuntimeError('Poll test did not reach the concurrent call')
             ready = kind == v11.COMMIT
-            return [(.014, telemetry(publication_sequence=index + 1, publication_tick_ms=1000 + 20 * index,
+            delay = .900 if kind == v11.APPEND else .014
+            return [(delay, telemetry(publication_sequence=index + 1, publication_tick_ms=1000 + 20 * index,
                                      ack_request=request, accepted_request_watermark=request, task=task,
                                      state=v11.READY if ready else 0, count=2 if ready else 0,
                                      flags=v11.ACK_VALID | 3 | (v11.COMMITTED if ready else 0)))]
@@ -437,10 +501,34 @@ class MasterTests(unittest.TestCase):
         self.assertEqual(seen, list(zip(range(2, 6), acks)))
         self.assertEqual(acks[-1].status.state, v11.READY)
         self.assertEqual([ack.opcode for ack in acks], [v11.BEGIN, v11.APPEND, v11.APPEND, v11.COMMIT])
+        for ack in acks[1:3]:
+            self.assertAlmostEqual(ack.received_at - ack.sent_at, .900)
         self.assertEqual([packet[3] for _, packet in port.writes],
                          [v11.QUERY, v11.BEGIN, v11.APPEND, v11.APPEND, v11.COMMIT, v11.QUERY])
         self.assertEqual(len(poll_result), 1)
         self.assertEqual(struct.unpack_from('<HII', port.writes[1][1], 34), (2, 0x615AABE9, 30000))
+
+    def test_upload_does_not_retry_after_opcode_specific_reply_deadline(self):
+        for delayed, delay, expected_wait, prefix in (
+                (v11.APPEND, 1.001, 1.000, [v11.BEGIN]),
+                (v11.COMMIT, .150, .100, [v11.BEGIN, v11.APPEND])):
+            with self.subTest(opcode=delayed):
+                master, port = self.make_master()
+
+                def response(index, kind, request, task):
+                    _, frame = port.regular_response(index, kind, request, task)[0]
+                    return [(delay if kind == delayed else .014, frame)]
+
+                port.response = response
+                master.discover()
+                with self.assertRaises(v11.ReplyTimeout) as failure:
+                    master.upload({'segments': [{'kind': 'move', 'distance_m': .5}]})
+                details = failure.exception.details
+                self.assertEqual(details['opcode'], delayed)
+                self.assertEqual([ack['opcode'] for ack in details['accepted_upload_prefix']], prefix)
+                self.assertEqual([packet[3] for _, packet in port.writes], [v11.QUERY, *prefix, delayed])
+                self.assertAlmostEqual(port.clock() - details['sent_at'], expected_wait, delta=.0021)
+                self.assertTrue(master.failed)
 
     def test_upload_failure_preserves_prior_ack_and_never_sends_commit(self):
         def response(index, kind, request, task):
