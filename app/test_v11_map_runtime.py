@@ -1,0 +1,432 @@
+import math
+from contextlib import nullcontext
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event
+import unittest
+from dataclasses import replace
+from unittest.mock import Mock, patch
+
+from v11_map_runtime import Navigation, load_map, same_pose
+from mcu_v11 import (ACK_VALID, EXECUTING, ODOM_INITIALIZED, ODOM_VALID, RENEW, STOP_CONFIRMED,
+                     Exchange, LinkError, QueuePlan, Telemetry)
+
+
+class Localization:
+    def __init__(self, result):
+        self.result = result
+        self.calls = 0
+
+    def publish(self, exchange):
+        pass
+
+    def localize(self, seed):
+        self.calls += 1
+        if isinstance(self.result, Exception):
+            raise self.result
+        return self.result
+
+
+class NavigationTest(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        folder = Path(tmp.name)
+        pgm, yaml = folder / 'map.pgm', folder / 'map.yaml'
+        pgm.write_bytes(b'P5\n80 80\n255\n' + bytes([254]) * 6400)
+        yaml.write_text('image: map.pgm\nresolution: 0.05\norigin: [0, 0, 0]\n'
+                        'negate: 0\noccupied_thresh: 0.65\nfree_thresh: 0.196\n',
+                        encoding='utf-8')
+        self.grid = load_map(pgm, yaml)
+        self.now = 5.
+        self.sample = Telemetry(
+            boot=42, epoch=1, publication_sequence=1, publication_tick_ms=100,
+            sample_sequence=1, measurement_tick_ms=95, task=0, ack_request=0,
+            ack_result=0, state=0, flags=ACK_VALID | ODOM_INITIALIZED | ODOM_VALID,
+            index=0, count=0, progress=0., x=0., y=0., yaw=0., v=0., w=0.,
+            position_left=0, position_right=0, left_tenths_rpm=0, right_tenths_rpm=0,
+            first_error=0, first_drive_error=0, first_error_tick_ms=0,
+            lease_remaining_ms=0, accepted_request_watermark=0)
+        self.nav = Navigation(self.grid, clock=lambda: self.now)
+        self.observe()
+
+    def observe(self, **changes):
+        self.sample = replace(self.sample, **changes)
+        self.nav.observe(Exchange(7, 1, self.now - .02, self.now, self.sample, '', ''))
+
+    def test_single_amcl_anchor_reused_by_two_goals(self):
+        pose = dict(x=1., y=1., yaw=0.)
+        localizer = Localization((pose, dict(x=0., y=0., yaw=0.)))
+        self.nav.localizer = localizer
+        self.nav.align(pose, 'amcl')
+        for goal in (dict(x=1.5, y=1.), dict(x=2., y=1.)):
+            self.nav.preview(goal)
+            result = self.nav.snapshot()
+            self.assertEqual(result['localization']['mode'], 'amcl')
+            plan = result['preview']
+            self.assertEqual(plan['queue_crc32'], QueuePlan.from_document(plan).checksum)
+            self.assertEqual(plan['path'][0], dict(x=1., y=1.))
+            self.assertTrue(result['can_start'])
+        self.assertEqual(localizer.calls, 1)
+
+    def test_failed_amcl_manual_anchor_projects_mcu_delta_into_map(self):
+        self.nav.localizer = Localization(TimeoutError('AMCL timed out'))
+        seed = dict(x=1., y=1., yaw=math.pi / 2)
+        self.observe(x=.75, y=.2)
+        with self.assertRaises(TimeoutError):
+            self.nav.align(seed, 'amcl')
+        self.assertIsNone(self.nav.snapshot()['pose'])
+        self.nav.align(seed, 'manual')
+        state = self.nav.snapshot()
+        self.assertEqual(state['localization']['mode'], 'manual')
+        self.assertAlmostEqual(state['local_pose']['x'], 0.)
+        self.assertAlmostEqual(state['local_pose']['y'], 0.)
+        self.observe(x=1.25, sample_sequence=2, measurement_tick_ms=145, publication_tick_ms=150)
+        state = self.nav.snapshot()
+        self.assertAlmostEqual(state['pose']['x'], 1.)
+        self.assertAlmostEqual(state['pose']['y'], 1.5)
+        self.assertAlmostEqual(state['local_pose']['x'], .5)
+        self.nav.preview(dict(x=1., y=2.))
+        self.assertEqual(len(self.nav.snapshot()['preview']['segments']), 1)
+
+    def test_duplicate_source_does_not_refresh_pose_or_invalidate_alignment(self):
+        self.nav.align(dict(x=1., y=1., yaw=0.), 'manual')
+        self.now += .260
+        self.observe(publication_sequence=2, publication_tick_ms=101)
+        state = self.nav.snapshot()
+        self.assertFalse(state['source_fresh'])
+        self.assertEqual(state['localization']['mode'], 'manual')
+        self.assertIsNone(state['pose'])
+        self.observe(flags=ACK_VALID | ODOM_INITIALIZED)
+        self.assertEqual(self.nav.snapshot()['localization']['mode'], 'unlocalized')
+
+    def test_query_misses_keep_owner_and_age_real_feedback_until_next_reply(self):
+        self.nav.mode = 'drive'
+        self.nav.align(dict(x=1., y=1., yaw=0.), 'manual')
+        self.nav.localizer = Mock()
+        initial = self.nav.latest
+        initial_alignment = self.nav.alignment
+        initial_source_time = self.nav.source_time
+        closed, port, master = Event(), object(), Mock(failed=False)
+        master.discover.return_value = initial
+        steps = iter(('drop', 'age', 'receive', 'verify'))
+
+        def query():
+            step = next(steps)
+            if step == 'drop':
+                self.now += .1
+                return None
+            if step == 'age':
+                state = self.nav.snapshot()
+                self.assertIs(self.nav.latest, initial)
+                self.assertEqual(self.nav.source_time, initial_source_time)
+                self.assertTrue(state['connected'])
+                self.assertTrue(state['source_fresh'])
+                self.assertIsNone(state['error'])
+                self.now += .16
+                return None
+            if step == 'receive':
+                state = self.nav.snapshot()
+                self.assertTrue(state['connected'])
+                self.assertTrue(state['can_stop'])
+                self.assertFalse(state['source_fresh'])
+                self.assertFalse(state['can_prepare'])
+                self.assertEqual(state['task']['phase'], 'unknown')
+                self.assertEqual(state['localization']['mode'], 'manual')
+                self.assertIs(self.nav.alignment, initial_alignment)
+                self.assertIsNone(state['pose'])
+                self.assertIsNone(state['error'])
+                self.now += .02
+                sample = replace(self.sample, publication_sequence=2, sample_sequence=2,
+                                 publication_tick_ms=150, measurement_tick_ms=145, x=.25)
+                return Exchange(7, 2, self.now - .01, self.now, sample, '', '')
+            state = self.nav.snapshot()
+            self.assertTrue(state['connected'])
+            self.assertTrue(state['source_fresh'])
+            self.assertTrue(state['can_prepare'])
+            self.assertEqual(state['task']['phase'], 'idle')
+            self.assertEqual(state['localization']['mode'], 'manual')
+            self.assertIs(self.nav.alignment, initial_alignment)
+            self.assertEqual(state['pose'], dict(x=1.25, y=1., yaw=0.))
+            self.assertEqual(self.nav.latest.status.sample_sequence, 2)
+            self.assertGreater(self.nav.source_time, initial_source_time)
+            self.assertIsNone(state['error'])
+            closed.set()
+            return None
+
+        master.query.side_effect = query
+        with patch('v11_map_runtime.open_port', return_value=nullcontext(port)) as opening, \
+                patch('v11_map_runtime.RkMaster', return_value=master) as owner, \
+                patch('builtins.print') as output:
+            self.nav.run('/dev/ttyUSB2', closed)
+        self.assertTrue(closed.is_set())
+        opening.assert_called_once_with('/dev/ttyUSB2', .1)
+        owner.assert_called_once_with(port)
+        master.start.assert_not_called()
+        master.renew.assert_not_called()
+        master.upload.assert_not_called()
+        master.stop.assert_not_called()
+        output.assert_not_called()
+        self.assertEqual(self.nav.localizer.publish.call_count, 2)
+
+    def test_actual_link_failure_still_closes_owner_and_reports_error(self):
+        master = Mock(failed=True)
+        master.discover.return_value = self.nav.latest
+        master.query.side_effect = LinkError('Serial exchange failed')
+        with patch('v11_map_runtime.open_port', return_value=nullcontext(object())), \
+                patch('v11_map_runtime.RkMaster', return_value=master), patch('builtins.print'):
+            self.nav.run('/dev/ttyUSB2', Event())
+        state = self.nav.snapshot()
+        self.assertFalse(state['connected'])
+        self.assertFalse(state['source_fresh'])
+        self.assertFalse(state['can_stop'])
+        self.assertEqual(state['task']['phase'], 'unknown')
+        self.assertEqual(state['error'], 'Serial exchange failed')
+
+    def test_same_pose_checks_distance_and_wrapped_heading_at_the_boundary(self):
+        reference = dict(x=0., y=0., yaw=math.radians(179.))
+        self.assertTrue(same_pose(dict(x=.02, y=0., yaw=math.radians(-179.)), reference))
+        self.assertFalse(same_pose(dict(x=.015, y=.015, yaw=reference['yaw']), reference))
+        self.assertFalse(same_pose(dict(x=0., y=0., yaw=math.radians(-178.9)), reference))
+
+    def test_manual_zero_accepts_small_pose_changes_but_rejects_displacement_over_limit(self):
+        seed = dict(x=1., y=1., yaw=0.)
+        require_stationary = self.nav._require_stationary
+        for displacement, success in ((.019, True), (.021, False)):
+            with self.subTest(displacement=displacement):
+                self.observe(x=0., yaw=math.pi - 1e-7)
+
+                def new_sample():
+                    if self.nav.work == 'aligning':
+                        self.observe(x=displacement, yaw=-math.pi + 1e-7)
+                    return require_stationary()
+
+                with patch.object(self.nav, '_require_stationary', side_effect=new_sample):
+                    if not success:
+                        with self.assertRaisesRegex(ValueError, '置零期间车体位置发生变化'):
+                            self.nav.align(seed, 'manual')
+                    else:
+                        self.nav.align(seed, 'manual')
+                        self.assertEqual(self.nav.snapshot()['local_pose'], dict(x=0., y=0., yaw=0.))
+
+    def test_preview_accepts_small_heading_change_but_rejects_over_limit(self):
+        self.nav.align(dict(x=1., y=1., yaw=0.), 'manual')
+        goal = dict(x=1.5, y=1.)
+        plan = self.grid.plan
+
+        for yaw, success in ((math.radians(1.9), True), (math.radians(2.1), False)):
+            with self.subTest(yaw=yaw):
+                self.observe(x=0., yaw=0.)
+
+                def plan_after_sample(pose, target):
+                    self.observe(x=4e-7, y=4e-7, yaw=yaw)
+                    return plan(pose, target)
+
+                with patch.object(self.grid, 'plan', side_effect=plan_after_sample):
+                    if success:
+                        self.nav.preview(goal)
+                    else:
+                        with self.assertRaisesRegex(ValueError, '规划期间起点已变化'):
+                            self.nav.preview(goal)
+                self.assertEqual(self.nav.snapshot()['can_start'], success)
+
+    def test_upload_validates_current_pose_and_checks_motion_before_and_after_upload(self):
+        for before, after, error in ((.010, .025, None),
+                                     (.021, .021, '^起点已变化'),
+                                     (.010, .031, '^上传期间起点已变化')):
+            with self.subTest(before=before, after=after):
+                self.nav = Navigation(self.grid, mode='drive', clock=lambda: self.now)
+                self.observe(x=0., yaw=0., task=0, state=0)
+                self.nav.align(dict(x=1., y=1., yaw=0.), 'manual')
+                self.nav.preview(dict(x=1.5, y=1.))
+                plan = self.nav.snapshot()['preview']
+                self.observe(x=before, yaw=2e-7)
+                current_pose = self.nav.snapshot()['pose']
+                master = Mock()
+
+                def upload(plan, on_ack):
+                    sample = replace(self.sample, task=1, state=2, x=after, yaw=3e-7)
+                    reply = Exchange(3, 3, self.now - .02, self.now, sample, '', '')
+                    on_ack(reply)
+                    return [reply]
+
+                master.upload.side_effect = upload
+                active = replace(self.sample, task=1, state=3, flags=self.sample.flags | EXECUTING,
+                                 lease_remaining_ms=30000)
+                master.start.return_value = Exchange(4, 4, self.now - .02, self.now, active, '', '')
+                with patch.object(self.grid, 'validate_plan', wraps=self.grid.validate_plan) as validate:
+                    if error:
+                        with self.assertRaisesRegex(ValueError, error):
+                            self.nav._upload(master, plan)
+                    else:
+                        self.nav._upload(master, plan)
+                    if before > .02:
+                        validate.assert_not_called()
+                        master.upload.assert_not_called()
+                    else:
+                        self.assertEqual(validate.call_args_list[0].args, (current_pose, plan))
+                        if error:
+                            self.assertEqual(validate.call_count, 1)
+                        else:
+                            self.assertEqual(validate.call_count, 2)
+                            self.assertAlmostEqual(validate.call_args.args[0]['x'], 1. + after)
+                        master.upload.assert_called_once()
+                if error:
+                    master.start.assert_not_called()
+                    self.assertIsNone(self.nav.lease_task)
+                else:
+                    master.start.assert_called_once_with(1)
+                    self.assertEqual(self.nav.lease_task, (42, 1, 1))
+
+    def test_renew_uses_fresh_owned_task_status_and_stops_on_cancel(self):
+        self.nav.mode = 'drive'
+        self.nav.lease_task = (42, 1, 7)
+        master = Mock()
+        active = self.sample.flags | EXECUTING
+        for index, remaining in enumerate((30000, 5010, 30000, 5010), start=2):
+            self.now += 25.
+            self.observe(task=7, state=4, flags=active, sample_sequence=index,
+                         lease_remaining_ms=remaining)
+            renewed = replace(self.sample, lease_remaining_ms=30000)
+            master.renew.return_value = Exchange(RENEW, index, self.now - .01, self.now, renewed, '', '')
+            self.nav._renew_if_due(master, self.nav.latest)
+            self.assertAlmostEqual(self.nav.snapshot()['task']['lease_remaining_s'],
+                                   29.98 if remaining == 30000 else 29.99)
+        self.assertEqual(master.renew.call_count, 2)
+        master.renew.assert_called_with(7)
+
+        self.nav.request_stop()
+        self.observe(task=7, state=4, flags=active, sample_sequence=6, lease_remaining_ms=4000)
+        self.nav._renew_if_due(master, self.nav.latest)
+        self.assertEqual(master.renew.call_count, 2)
+        self.assertIsNone(self.nav.lease_task)
+
+    def test_never_adopts_a_discovered_or_replaced_active_task(self):
+        active = self.sample.flags | EXECUTING
+        self.observe(task=7, state=4, flags=active, lease_remaining_ms=4000)
+        master = Mock()
+        self.nav._renew_if_due(master, self.nav.latest)
+        self.nav.lease_task = (42, 1, 7)
+        self.observe(task=8, state=4, flags=active, lease_remaining_ms=4000)
+        self.nav._renew_if_due(master, self.nav.latest)
+        self.assertIsNone(self.nav.lease_task)
+        master.renew.assert_not_called()
+
+    def test_boot_change_invalidates_prepared_route(self):
+        self.nav.align(dict(x=1., y=1., yaw=0.), 'manual')
+        self.nav.preview(dict(x=1.5, y=1.))
+        old_id = self.nav.snapshot()['preview']['id']
+        self.observe(boot=43)
+        self.assertIsNone(self.nav.snapshot()['preview'])
+        with self.assertRaises(ValueError):
+            self.nav.request_start(old_id)
+
+    def test_start_consumes_preview_but_keeps_route_visible(self):
+        self.nav.align(dict(x=1., y=1., yaw=0.), 'manual')
+        self.nav.preview(dict(x=1.5, y=1.))
+        plan = self.nav.snapshot()['preview']
+        self.nav.request_start(plan['id'])
+        state = self.nav.snapshot()
+        self.assertIsNone(state['preview'])
+        self.assertEqual(state['route']['path'], plan['path'])
+        self.assertFalse(state['can_start'])
+        self.assertFalse(state['can_stop'])
+        with self.assertRaises(ValueError):
+            self.nav.request_stop()
+        with self.assertRaises(ValueError):
+            self.nav.request_start(plan['id'])
+
+    def obstacle_test_start(self):
+        self.grid.use_modeled_error_margin = False
+        scanner = Mock()
+        scanner.latest.return_value = (dict(boot=42, epoch=1, x=0., y=0., yaw=0.), ())
+        self.nav = Navigation(self.grid, mode='drive', clock=lambda: self.now, scanner=scanner)
+        self.observe()
+        self.nav.align(dict(x=.6, y=2., yaw=0.), 'manual')
+        self.nav.preview(dict(x=3.45, y=2.))
+        self.nav.request_start(self.nav.plan['id'])
+        self.nav.pending = self.nav.work = None
+        self.nav.lease_task = (42, 1, 1)
+        self.observe(task=1, state=4, flags=self.sample.flags | EXECUTING, lease_remaining_ms=25000)
+        return scanner
+
+    def test_blocked_route_stops_then_replans_from_stopped_pose_and_starts_new_task(self):
+        scanner = self.obstacle_test_start()
+        master = Mock()
+        scanner.latest.return_value[0]['x'] = .10
+        scanner.latest.return_value = (scanner.latest.return_value[0], ((1.20, 0.),))
+        self.nav._avoidance_cycle(master, self.nav.latest)
+        self.assertTrue(self.nav.stop_requested)
+        self.assertIsNone(self.nav.lease_task)
+        self.assertEqual(self.nav.snapshot()['avoidance']['phase'], 'stopping')
+        self.assertAlmostEqual(self.nav.snapshot()['avoidance']['points'][0]['x'], 1.90)
+        master.upload.assert_not_called()
+
+        self.observe(state=9, flags=self.sample.flags & ~EXECUTING | STOP_CONFIRMED,
+                     first_error=1, lease_remaining_ms=0, x=.20)
+        master.stop.return_value = dict(stop_verified=True)
+        self.nav._stop(master)
+        self.nav.stop_requested = False
+        master.stop.assert_called_once()
+        # The triggering return can be absent from the next front scan.
+        scanner.latest.return_value = (scanner.latest.return_value[0], ())
+        master.query.return_value = self.nav.latest
+        self.nav._avoidance_cycle(master, self.nav.latest)
+        route = self.nav.pending
+        self.assertEqual(route['goal'], dict(x=3.45, y=2.))
+        self.assertAlmostEqual(route['start']['x'], .8)
+        self.assertGreater(len(route['path']), 2)
+        self.assertEqual(self.nav.snapshot()['avoidance']['phase'], 'resuming')
+
+        def upload(plan, on_ack):
+            self.assertIs(plan, route)
+            ready = replace(self.nav.latest, status=replace(self.sample, task=2, state=2, first_error=0))
+            on_ack(ready)
+            return [ready]
+
+        master.upload.side_effect = upload
+        master.start.return_value = replace(self.nav.latest, status=replace(
+            self.sample, task=2, state=3, first_error=0, lease_remaining_ms=30000,
+            flags=self.sample.flags & ~STOP_CONFIRMED | EXECUTING))
+        self.nav._upload(master, route)
+        master.start.assert_called_once_with(2)
+        self.assertEqual(self.nav.lease_task, (42, 1, 2))
+        self.assertEqual(self.nav.snapshot()['avoidance']['replans'], 1)
+
+    def test_blocked_goal_waits_and_manual_stop_discards_auto_restart(self):
+        scanner = self.obstacle_test_start()
+        master = Mock()
+        scanner.latest.return_value = (scanner.latest.return_value[0], ((2.85, 0.),))
+        self.nav._avoidance_cycle(master, self.nav.latest)
+        self.assertTrue(self.nav.stop_requested)
+        self.observe(state=9, flags=self.sample.flags & ~EXECUTING | STOP_CONFIRMED,
+                     first_error=1, lease_remaining_ms=0)
+        master.stop.return_value = dict(stop_verified=True)
+        self.nav._stop(master)
+        self.nav.stop_requested = False
+        self.nav._avoidance_cycle(master, self.nav.latest)
+        self.assertEqual(self.nav.snapshot()['avoidance']['phase'], 'waiting')
+        self.assertIsNone(self.nav.pending)
+        self.nav.request_stop()
+        self.assertIsNone(self.nav.detour)
+        self.assertEqual(self.nav.snapshot()['avoidance']['phase'], 'cancelled')
+        master.query.assert_not_called()
+        master.upload.assert_not_called()
+        master.start.assert_not_called()
+
+    def test_obstacle_stop_without_measured_proof_does_not_plan_a_restart(self):
+        scanner = self.obstacle_test_start()
+        master = Mock()
+        scanner.latest.return_value = (scanner.latest.return_value[0], ((1.5, 0.),))
+        self.nav._avoidance_cycle(master, self.nav.latest)
+        self.assertTrue(self.nav.stop_requested)
+        master.stop.return_value = dict(stop_verified=False, error=dict(code='stop_proof_deadline'))
+        self.nav._stop(master)
+        self.assertIsNone(self.nav.detour)
+        self.assertEqual(self.nav.snapshot()['avoidance']['phase'], 'cancelled')
+        master.query.assert_not_called()
+        master.start.assert_not_called()
+
+
+if __name__ == '__main__':
+    unittest.main()
